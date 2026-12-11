@@ -124,6 +124,7 @@ class NetlistComponent:
     description: str = ''
     pin_count: int = 0  # number of distinct pins appearing in nets
     properties: Dict[str, str] = field(default_factory=dict)  # KiCad symbol properties, e.g. FREQ, VAMPL
+    footprint: str = ''  # assigned footprint, e.g. 'Package_DIP:DIP-8_W7.62mm' (used for DIP row spacing)
 
 
 @dataclass
@@ -191,6 +192,7 @@ def parse(path: str | Path) -> Netlist:
             lib   = _val(_find(libsrc, 'lib'))   if libsrc else ''
             part  = _val(_find(libsrc, 'part'))  if libsrc else ''
             desc  = _val(_find(libsrc, 'description')) if libsrc else ''
+            fp    = _val(_find(comp, 'footprint'))
             props: Dict[str, str] = {}
             for prop in _find_all(comp, 'property'):
                 pname = _val(_find(prop, 'name'))
@@ -200,7 +202,7 @@ def parse(path: str | Path) -> Netlist:
             if ref:
                 components[ref] = NetlistComponent(
                     ref=ref, value=value, symbol=part, lib=lib, description=desc,
-                    properties=props,
+                    properties=props, footprint=fp,
                 )
 
     # --- nets ---

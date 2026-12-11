@@ -24,6 +24,16 @@ Double_rails layout additionally has:
 - 2 shared left vertical rails: vert_plus, vert_minus
 - 2 shared right vertical rails: vert_right_plus, vert_right_minus
 
+Prototype boards:
+  'perfboard'    — a cols x rows grid of isolated plated-through pads (2-layer
+                   protoboard). Optional bus strips along the top/bottom edges.
+  'stripboard'   — Veroboard: a cols x rows grid of drilled holes with bare
+                   copper strips running horizontally (or vertically) through
+                   every row. Strips can be cut at a hole (spot-face cutter)
+                   or between two holes (knife cut); optional pre-segmented
+                   strips (e.g. 3-hole TriPad).
+  Both use GridHole(col, row) addresses; see ProtoSpec / StripCut.
+
 Connectivity rules (static):
 - All holes in the same column + same bank + same section are connected (tie strips)
 - All holes in the same power rail + same section are connected
@@ -73,6 +83,17 @@ ALL_RAIL_NAMES = (RAIL_NAMES + VERT_RAIL_NAMES + VERT_RAIL_NAMES_RIGHT
 RAIL_LEN = 50       # holes per rail: 25 left + 25 right (10 groups of 5)
 RAIL_SPLIT = 25     # rails are split into two electrically separate halves here
 TERMINAL_NAMES = ('GND', 'V1', 'V2', 'V3', 'V4')
+
+# Prototype-board layouts (perfboard / stripboard). Geometry comes from a
+# ProtoSpec rather than the fixed per-layout tables below.
+PROTO_LAYOUTS = frozenset({'perfboard', 'stripboard'})
+PROTO_MIN_SIZE = 4
+PROTO_MAX_SIZE = 120
+
+# Wire styles. 'jumper' is the original insulated jumper wire (component
+# side); 'bare' is tinned bare wire run on the solder side; 'bridge' is a
+# solder blob joining two neighbouring pads.
+WIRE_STYLES = ('jumper', 'bare', 'bridge')
 
 # Derived per-layout constants
 _LAYOUT_PARAMS: Dict[str, Tuple[int, int]] = {
@@ -166,7 +187,95 @@ class ModulePin:
         return f"ModulePin({self.ref}, {self.pin})"
 
 
-Hole = Union[TieHole, RailHole, Terminal, ModulePin]
+def grid_row_label(row: int) -> str:
+    """1 -> 'A', 26 -> 'Z', 27 -> 'AA' … (spreadsheet-style strip letters)."""
+    label = ''
+    n = row
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        label = chr(ord('A') + rem) + label
+    return label
+
+
+@dataclass(frozen=True)
+class GridHole:
+    """A hole on a perfboard / stripboard grid. col runs along x (1-based),
+    row along y (1-based). Rows are labelled A, B, C … like stripboard strips."""
+    col: int
+    row: int
+
+    def __post_init__(self):
+        assert self.col >= 1, f"Column {self.col} must be >= 1"
+        assert self.row >= 1, f"Row {self.row} must be >= 1"
+
+    def __repr__(self):
+        return f"{grid_row_label(self.row)}{self.col}"
+
+
+@dataclass(frozen=True)
+class ProtoSpec:
+    """Electrical description of a prototype board.
+
+    cols, rows : grid size in holes
+    strip_dir  : stripboard only — 'h' strips run along x (one strip per row),
+                 'v' strips run along y (one strip per column)
+    segment    : stripboard only — 0 = continuous strips; N = strips come
+                 pre-broken into N-hole pieces (3 = TriPad style)
+    bus_rows   : perfboard only — number of continuous bus strips along each
+                 of the top and bottom edges (0, 1 or 2)
+    """
+    cols: int = 30
+    rows: int = 20
+    strip_dir: str = 'h'
+    segment: int = 0
+    bus_rows: int = 0
+
+    def __post_init__(self):
+        object.__setattr__(self, 'cols', max(PROTO_MIN_SIZE, min(PROTO_MAX_SIZE, int(self.cols))))
+        object.__setattr__(self, 'rows', max(PROTO_MIN_SIZE, min(PROTO_MAX_SIZE, int(self.rows))))
+        if self.strip_dir not in ('h', 'v'):
+            object.__setattr__(self, 'strip_dir', 'h')
+        object.__setattr__(self, 'segment', max(0, int(self.segment)))
+        object.__setattr__(self, 'bus_rows', max(0, min(2, int(self.bus_rows))))
+
+    def contains(self, hole) -> bool:
+        return (isinstance(hole, GridHole)
+                and 1 <= hole.col <= self.cols and 1 <= hole.row <= self.rows)
+
+    def to_json(self) -> dict:
+        return {'cols': self.cols, 'rows': self.rows, 'strip_dir': self.strip_dir,
+                'segment': self.segment, 'bus_rows': self.bus_rows}
+
+    @classmethod
+    def from_json(cls, d: Optional[dict]) -> 'ProtoSpec':
+        d = d or {}
+        return cls(cols=d.get('cols', 30), rows=d.get('rows', 20),
+                   strip_dir=d.get('strip_dir', 'h'), segment=d.get('segment', 0),
+                   bus_rows=d.get('bus_rows', 0))
+
+
+@dataclass(frozen=True)
+class StripCut:
+    """A break in a copper strip.
+
+    at_hole=True  : spot-face cut drilled out at hole (col, row) — the hole
+                    loses its copper and both neighbouring links are broken.
+    at_hole=False : knife cut between (col, row) and the next hole along the
+                    strip direction ((col+1, row) for 'h', (col, row+1) for 'v').
+    """
+    col: int
+    row: int
+    at_hole: bool = True
+
+    def to_json(self) -> list:
+        return [self.col, self.row, 'hole' if self.at_hole else 'gap']
+
+    @classmethod
+    def from_json(cls, d: list) -> 'StripCut':
+        return cls(int(d[0]), int(d[1]), (d[2] if len(d) > 2 else 'hole') == 'hole')
+
+
+Hole = Union[TieHole, RailHole, Terminal, ModulePin, GridHole]
 
 
 class UnionFind:
@@ -220,6 +329,7 @@ class Wire:
     h2: Hole
     color: str = '#e8c020'  # default jumper wire yellow
     mid_point: Optional[Tuple[int, int]] = None  # bend point in canvas px, or None for straight
+    style: str = 'jumper'   # 'jumper' | 'bare' | 'bridge' (see WIRE_STYLES)
 
 
 class Breadboard:
@@ -228,16 +338,27 @@ class Breadboard:
 
     The connectivity is rebuilt on demand via build_connectivity().
 
-    layout: one of 'half', 'full', 'double', 'triple'
+    layout: one of 'half', 'full', 'double', 'triple', …, or one of
+    PROTO_LAYOUTS ('perfboard', 'stripboard'), which take their geometry from
+    `proto` (a ProtoSpec; defaults are used when omitted).
     """
 
-    def __init__(self, layout: str = 'full', rail_split: bool = True):
+    def __init__(self, layout: str = 'full', rail_split: bool = True,
+                 proto: Optional[ProtoSpec] = None):
         self.layout = layout
         self.rail_split = rail_split
-        self.columns, self.sections = _LAYOUT_PARAMS.get(layout, (COLUMNS, 1))
+        if layout in PROTO_LAYOUTS:
+            self.proto: Optional[ProtoSpec] = proto if proto is not None else ProtoSpec()
+            self.columns, self.sections = self.proto.cols, 1
+        else:
+            self.proto = None
+            self.columns, self.sections = _LAYOUT_PARAMS.get(layout, (COLUMNS, 1))
         self._placements: Dict[str, PlacedComponent] = {}   # ref → placement
         self._wires: List[Wire] = []
+        self._cuts: Set[StripCut] = set()                    # stripboard track cuts
         self._static: List[Tuple[Hole, Hole]] = list(self._build_static())
+        self._strip_holes: Set[Hole] = {h for link in self._static for h in link} \
+            if self.proto is not None else set()
         self._terminal_nets: Dict[str, str] = {}            # terminal_name → net_name
         self._probe_holes:   Dict[str, Optional[Hole]]       = {n: None for n in PROBE_NAMES}
         self._probe_nets:    Dict[str, str]                  = {n: ''   for n in PROBE_NAMES}
@@ -251,6 +372,9 @@ class Breadboard:
     def _build_static(self):
         if self.layout == 'sunny-11':
             yield from self._build_static_sunny11()
+            return
+        if self.proto is not None:
+            yield from self._build_static_proto()
             return
 
         # Tie strips: connect each hole to its neighbour in the same bank, per section
@@ -312,6 +436,42 @@ class Breadboard:
         for i in range(1, 2 * SUNNY11_LOWER_RAIL_LEN):
             yield RailHole('sunny_bot_minus', i), RailHole('sunny_bot_minus', i + 1)
 
+    def _build_static_proto(self):
+        """Copper that is part of the bare board: stripboard strips (optionally
+        pre-segmented) and perfboard bus strips. Plain perfboard pads are
+        isolated, so they contribute nothing here."""
+        spec = self.proto
+        if self.layout == 'stripboard':
+            seg = spec.segment
+            if spec.strip_dir == 'h':
+                for row in range(1, spec.rows + 1):
+                    for col in range(1, spec.cols):
+                        if seg and col % seg == 0:
+                            continue   # factory break between pre-cut segments
+                        yield GridHole(col, row), GridHole(col + 1, row)
+            else:
+                for col in range(1, spec.cols + 1):
+                    for row in range(1, spec.rows):
+                        if seg and row % seg == 0:
+                            continue
+                        yield GridHole(col, row), GridHole(col, row + 1)
+            return
+        # perfboard: optional bus strips along the top and bottom edges
+        for row in self.bus_rows():
+            for col in range(1, spec.cols):
+                yield GridHole(col, row), GridHole(col + 1, row)
+
+    def bus_rows(self) -> List[int]:
+        """Perfboard rows that are continuous bus strips (outermost first,
+        top edge then bottom edge)."""
+        if self.proto is None or self.layout != 'perfboard':
+            return []
+        n = self.proto.bus_rows
+        rows = self.proto.rows
+        top = list(range(1, n + 1))
+        bot = [r for r in range(rows, rows - n, -1) if r not in top]
+        return top + bot
+
     def set_rail_split(self, value: bool) -> None:
         """Toggle the mid-rail electrical disconnect and rebuild the static topology."""
         self.rail_split = value
@@ -339,8 +499,9 @@ class Breadboard:
     # Dynamic state: wires
     # ------------------------------------------------------------------
 
-    def add_wire(self, h1: Hole, h2: Hole, color: str = '#e8c020') -> Wire:
-        w = Wire(h1, h2, color)
+    def add_wire(self, h1: Hole, h2: Hole, color: str = '#e8c020',
+                 style: str = 'jumper') -> Wire:
+        w = Wire(h1, h2, color, style=style if style in WIRE_STYLES else 'jumper')
         self._wires.append(w)
         return w
 
@@ -365,14 +526,113 @@ class Breadboard:
     # Connectivity
     # ------------------------------------------------------------------
 
+    def _static_connectivity(self) -> UnionFind:
+        """UnionFind of the bare board (static strips/rails minus track cuts),
+        cached per cut-set — re-unioning a few thousand stripboard links on
+        every repaint was the dominant cost of the live ratsnest preview."""
+        key = frozenset(self._cuts)
+        cached = getattr(self, '_static_uf_cache', None)
+        if cached is not None and cached[0] == key and cached[1] is self._static:
+            return cached[2]
+        uf = UnionFind()
+        broken = self._broken_links() if self._cuts else None
+        for h1, h2 in self._static:
+            if broken and frozenset((h1, h2)) in broken:
+                continue
+            uf.union(h1, h2)
+        for x in list(uf._parent):   # flatten so later finds are O(1)
+            uf.find(x)
+        self._static_uf_cache = (key, self._static, uf)
+        return uf
+
     def build_connectivity(self) -> UnionFind:
         """Build full connectivity graph from current state."""
+        base = self._static_connectivity()
         uf = UnionFind()
-        for h1, h2 in self._static:
-            uf.union(h1, h2)
+        uf._parent = dict(base._parent)
+        uf._rank = dict(base._rank)
         for w in self._wires:
             uf.union(w.h1, w.h2)
         return uf
+
+    # ------------------------------------------------------------------
+    # Stripboard track cuts
+    # ------------------------------------------------------------------
+
+    def strip_axis(self) -> str:
+        """Direction strips run in: 'h' or 'v'. Perfboard bus strips are 'h'."""
+        if self.proto is not None and self.layout == 'stripboard':
+            return self.proto.strip_dir
+        return 'h'
+
+    def strip_next(self, hole: GridHole) -> GridHole:
+        if self.strip_axis() == 'h':
+            return GridHole(hole.col + 1, hole.row)
+        return GridHole(hole.col, hole.row + 1)
+
+    def strip_prev(self, hole: GridHole) -> Optional[GridHole]:
+        if self.strip_axis() == 'h':
+            return GridHole(hole.col - 1, hole.row) if hole.col > 1 else None
+        return GridHole(hole.col, hole.row - 1) if hole.row > 1 else None
+
+    def is_strip_hole(self, hole: Hole) -> bool:
+        """True if the hole sits on factory copper strip (where cuts make sense)."""
+        return hole in self._strip_holes
+
+    def has_strip_link(self, h1: Hole, h2: Hole) -> bool:
+        """True if bare-board copper joins h1 to h2 directly (ignoring cuts)."""
+        if not (isinstance(h1, GridHole) and isinstance(h2, GridHole)):
+            return False
+        if h1 not in self._strip_holes or h2 not in self._strip_holes:
+            return False
+        a, b = (h1, h2) if (h1.col, h1.row) < (h2.col, h2.row) else (h2, h1)
+        if self.strip_next(a) != b:
+            return False
+        seg = self.proto.segment if (self.proto and self.layout == 'stripboard') else 0
+        if seg:
+            pos = a.col if self.strip_axis() == 'h' else a.row
+            if pos % seg == 0:
+                return False
+        return True
+
+    def _broken_links(self) -> Set[frozenset]:
+        broken: Set[frozenset] = set()
+        for cut in self._cuts:
+            h = GridHole(cut.col, cut.row)
+            nxt = self.strip_next(h)
+            broken.add(frozenset((h, nxt)))
+            if cut.at_hole:
+                prv = self.strip_prev(h)
+                if prv is not None:
+                    broken.add(frozenset((prv, h)))
+        return broken
+
+    def add_cut(self, cut: StripCut) -> bool:
+        if cut in self._cuts:
+            return False
+        self._cuts.add(cut)
+        return True
+
+    def remove_cut(self, cut: StripCut) -> bool:
+        if cut in self._cuts:
+            self._cuts.discard(cut)
+            return True
+        return False
+
+    def toggle_cut(self, cut: StripCut) -> bool:
+        """Add the cut if absent, remove it if present. Returns True if it now exists."""
+        if cut in self._cuts:
+            self._cuts.discard(cut)
+            return False
+        self._cuts.add(cut)
+        return True
+
+    def clear_cuts(self) -> None:
+        self._cuts.clear()
+
+    @property
+    def cuts(self) -> Set[StripCut]:
+        return set(self._cuts)
 
     # ------------------------------------------------------------------
     # Terminal net assignments

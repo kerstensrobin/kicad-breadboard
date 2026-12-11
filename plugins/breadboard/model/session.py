@@ -14,6 +14,12 @@ File format (version 1):
     {"h1": ["tie", 5, "a"], "h2": ["rail", "top_plus", 3], "color": "#e8c020"}
   ]
 }
+
+Prototype boards add, under "board":
+  "proto": {"cols": 30, "rows": 20, "strip_dir": "h", "segment": 0, "bus_rows": 0},
+  "cuts":  [[12, 4, "hole"], [7, 9, "gap"]]
+and grid holes serialise as ["grid", col, row]. Wires may carry
+"style": "bare" | "bridge" (absent = "jumper").
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ from typing import Any, Dict, Optional
 from .breadboard import (
     Breadboard, PlacedComponent, Wire,
     TieHole, RailHole, Terminal, ModulePin, Hole,
+    GridHole, ProtoSpec, StripCut, PROTO_LAYOUTS, WIRE_STYLES,
     TERMINAL_NAMES, PROBE_NAMES,
 )
 
@@ -45,6 +52,8 @@ def _hole_to_json(h: Hole) -> list:
         return ['terminal', h.name]
     if isinstance(h, ModulePin):
         return ['module', h.ref, h.pin]
+    if isinstance(h, GridHole):
+        return ['grid', h.col, h.row]
     raise TypeError(f"Unknown hole type: {type(h)}")
 
 
@@ -60,6 +69,8 @@ def _hole_from_json(data: list) -> Hole:
         return Terminal(name=data[1])
     if kind == 'module':
         return ModulePin(ref=data[1], pin=int(data[2]))
+    if kind == 'grid':
+        return GridHole(col=int(data[1]), row=int(data[2]))
     raise ValueError(f"Unknown hole kind: {kind!r}")
 
 
@@ -78,6 +89,11 @@ def save_session(board: Breadboard, netlist_path: Optional[str], path: str,
         'placements': [],
         'wires': [],
     }
+
+    if board.proto is not None:
+        doc['board']['proto'] = board.proto.to_json()
+        if board.cuts:
+            doc['board']['cuts'] = sorted(c.to_json() for c in board.cuts)
 
     for name in TERMINAL_NAMES:
         net = board.get_terminal_net(name)
@@ -106,6 +122,8 @@ def save_session(board: Breadboard, netlist_path: Optional[str], path: str,
         }
         if wire.mid_point:
             entry['mid'] = list(wire.mid_point)
+        if wire.style != 'jumper':
+            entry['style'] = wire.style
         doc['wires'].append(entry)
 
     probes = {}
@@ -166,7 +184,14 @@ def load_session(path: str) -> Dict[str, Any]:
                     h[1] = ref_rename.get(h[1], h[1])
 
     board_cfg = raw.get('board', {})
-    board = Breadboard(layout=board_cfg.get('layout', 'full'))
+    layout = board_cfg.get('layout', 'full')
+    proto = ProtoSpec.from_json(board_cfg.get('proto')) if layout in PROTO_LAYOUTS else None
+    board = Breadboard(layout=layout, proto=proto)
+    for c in board_cfg.get('cuts', []) if proto is not None else []:
+        try:
+            board.add_cut(StripCut.from_json(c))
+        except (TypeError, ValueError, IndexError):
+            pass
 
     for name, net in raw.get('terminals', {}).items():
         if name in TERMINAL_NAMES and net:
@@ -184,7 +209,8 @@ def load_session(path: str) -> Dict[str, Any]:
         board.place(placed)
 
     for w in raw.get('wires', []):
-        wire = board.add_wire(_hole_from_json(w['h1']), _hole_from_json(w['h2']), w.get('color', '#e8c020'))
+        wire = board.add_wire(_hole_from_json(w['h1']), _hole_from_json(w['h2']), w.get('color', '#e8c020'),
+                              style=w.get('style', 'jumper'))
         mid = w.get('mid')
         if mid and len(mid) == 2:
             wire.mid_point = (int(mid[0]), int(mid[1]))
