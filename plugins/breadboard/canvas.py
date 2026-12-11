@@ -87,6 +87,9 @@ def _parse_svg_size(path: str):
 from .model import (
     Breadboard, PlacedComponent, Wire,
     TieHole, RailHole, Terminal, ModulePin, Hole,
+    GridHole, ProtoSpec, StripCut, PROTO_LAYOUTS, grid_row_label,
+    grid_place, grid_anchor_pin, default_turns, dip_row_span, auto_dip_cuts,
+    rotate_offset,
     COLUMNS, HALF_COLUMNS, MINI_COLUMNS, TOP_ROWS, BOT_ROWS, ALL_ROWS,
     RAIL_NAMES, VERT_RAIL_NAMES, RAIL_LEN, VERT_RAIL_LEN_PER_SECTION, RAIL_SPLIT, TERMINAL_NAMES,
     RAILLESS_LAYOUTS,
@@ -153,6 +156,27 @@ SUNNY11_BLOCK_GAP_X = SUNNY11_GAP  # gap between the V1 and V2 blocks — the sa
                                     # a wider seam, matching the real board
 SUNNY11_BLOCK_GAP_Y = 36        # gap between the upper blocks and the lower block
 
+# Prototype boards (perfboard / stripboard): margin of bare board between
+# the outermost hole centres and the board edge — room for the row/column
+# labels and the corner mounting holes.
+PROTO_EDGE = 40
+PROTO_PAD_R = 6         # copper pad radius (≈1.7 mm pad at 0.1" pitch)
+PROTO_DRILL_R = 2       # drilled hole radius
+PROTO_STRIP_W = 14      # stripboard copper strip width
+PROTO_MOUNT_R = 7       # corner mounting hole radius
+
+# Visual presets for the prototype boards (keys used in prefs / the dialog).
+PROTO_BOARD_COLORS = {
+    'perfboard':  '#2f6b3f',   # green solder-masked FR-4
+    'stripboard': '#c8a165',   # SRBP / phenolic, the classic Veroboard tan
+}
+PROTO_FINISHES = {
+    # name: (pad / strip colour, darker edge colour)
+    'tin':    ('#c9cdd1', '#8e9399'),
+    'copper': ('#d08a4e', '#9a5a2a'),
+    'gold':   ('#d9b44a', '#9c7c24'),
+}
+
 # Binding posts (circular)
 TERM_R = 30         # radius of binding-post circle
 TERM_CX = TERM_R + 8   # x-centre of all binding posts (from canvas left edge)
@@ -187,6 +211,7 @@ MODE_DRAW_RECT     = 'draw_rect'
 MODE_DRAW_TEXT     = 'draw_text'
 MODE_DRAW_CIRCLE   = 'draw_circle'
 MODE_DRAW_TEXTBOX  = 'draw_textbox'
+MODE_CUT           = 'cut'          # stripboard: toggle track cuts
 
 _DRAW_MODES = frozenset({MODE_DRAW_LINE, MODE_DRAW_RECT, MODE_DRAW_TEXT,
                          MODE_DRAW_CIRCLE, MODE_DRAW_TEXTBOX})
@@ -358,7 +383,7 @@ class CanvasLayout:
 
     def __init__(self, board_layout: str = 'full', binding_post_side: str = 'left',
                  show_branding: bool = False, rail_split: bool = True,
-                 num_terminals: int = 3):
+                 num_terminals: int = 3, proto: Optional[ProtoSpec] = None):
         # Normalize legacy 'top'/'bottom' → 'top_right'/'bottom_right'
         if binding_post_side == 'top':    binding_post_side = 'top_right'
         if binding_post_side == 'bottom': binding_post_side = 'bottom_right'
@@ -371,6 +396,13 @@ class CanvasLayout:
         self.board_layout      = board_layout
         self.binding_post_side = binding_post_side
         self.rail_split        = rail_split
+        self.show_branding     = show_branding
+        self.num_terminals     = num_terminals
+        self.proto: Optional[ProtoSpec] = None
+        if board_layout in PROTO_LAYOUTS:
+            self._init_proto(proto if proto is not None else ProtoSpec(),
+                             binding_post_side, show_branding, num_terminals)
+            return
         if board_layout == 'sunny-11':
             self._init_sunny11()
             return
@@ -585,6 +617,177 @@ class CanvasLayout:
         else:
             self.branding_rect: Optional[wx.Rect] = None
             self.branding_rotated = False
+
+    # ------------------------------------------------------------------
+    # Prototype boards: perfboard / stripboard (plain cols x rows grid)
+    # ------------------------------------------------------------------
+
+    def _init_proto(self, proto: ProtoSpec, binding_post_side: str,
+                    show_branding: bool, num_terminals: int) -> None:
+        self.proto = proto
+        self.columns = proto.cols
+        self.sections = 1
+        self.has_rails = False
+        self.rail_len = 0
+        self._vert_rail_cx: Dict[str, int] = {}
+        self._vert_hole_y: List[int] = []
+        self._module_pin_xy: Dict[Tuple[str, int], Tuple[int, int]] = {}
+
+        _is_top    = binding_post_side.startswith('top_')
+        _is_bottom = binding_post_side.startswith('bottom_')
+        _is_left   = binding_post_side == 'left'
+        _is_right  = binding_post_side == 'right'
+        _is_horiz  = _is_left or _is_right
+        _h_align   = binding_post_side.rsplit('_', 1)[-1] if (_is_top or _is_bottom) else ''
+        _brand = BRAND_STRIP if show_branding else 0
+        _brand_gap = 8
+        _POST_BOARD_GAP = 40
+        _post_extra = TERM_R * 2 + MARGIN * 2
+
+        grid_w = (proto.cols - 1) * PITCH
+        grid_h = (proto.rows - 1) * PITCH
+        body_w = grid_w + 2 * PROTO_EDGE
+        body_h = grid_h + 2 * PROTO_EDGE
+
+        _max_terms = 4 if (not _is_horiz or proto.rows >= 16) else 3
+        _active = TERMINAL_NAMES[:max(2, min(num_terminals, _max_terms))]
+        n = len(_active)
+
+        top_extra = _post_extra if _is_top else 0
+        bot_extra = _post_extra if _is_bottom else 0
+        body_top = MARGIN + top_extra
+
+        if _is_left:
+            term_cx = MARGIN + (_brand + _brand_gap if _brand else 0) + TERM_R
+            body_left = term_cx + TERM_R + _POST_BOARD_GAP
+        else:
+            term_cx = 0
+            body_left = MARGIN
+        body_right = body_left + body_w
+        if _is_right:
+            term_cx = body_right + _POST_BOARD_GAP + TERM_R
+
+        self.body_rect = wx.Rect(body_left, body_top, body_w, body_h)
+        self.grid_left = body_left + PROTO_EDGE
+        self.grid_top = body_top + PROTO_EDGE
+        self.board_left = self.grid_left            # col_x() compatibility
+
+        self.total_height = body_top + body_h + MARGIN + bot_extra
+        if _is_horiz:
+            # make sure the binding posts never overlap on a short board
+            self.total_height = max(self.total_height, n * (2 * TERM_R + 14) + 2 * MARGIN)
+        right_edge = body_right
+        if _is_right:
+            right_edge = term_cx + TERM_R + (_brand_gap + _brand if _brand else 0)
+        self._total_width = right_edge + MARGIN
+
+        if _is_horiz:
+            v_margin = int(self.total_height * 0.18)
+            spacing = (self.total_height - 2 * v_margin) // max(1, n - 1)
+            self._term_pos = {name: (term_cx, v_margin + i * spacing)
+                              for i, name in enumerate(_active)}
+        else:
+            h_spacing = TERM_R * 3 + 12
+            if _h_align == 'left':
+                start_x = body_left + TERM_R
+            elif _h_align == 'center':
+                start_x = (body_left + body_right) // 2 - (n - 1) * h_spacing // 2
+            else:
+                start_x = body_right - (n - 1) * h_spacing - TERM_R
+            term_y = (MARGIN // 2 + TERM_R + 4) if _is_top \
+                else (body_top + body_h + MARGIN // 2 + TERM_R + 4)
+            self._term_pos = {name: (start_x + i * h_spacing, term_y)
+                              for i, name in enumerate(_active)}
+            # posts wider than the board: widen the canvas rather than clip
+            far = max(x for x, _ in self._term_pos.values()) + TERM_R + MARGIN
+            self._total_width = max(self._total_width, far)
+        self._term_y = {name: pos[1] for name, pos in self._term_pos.items()}
+
+        self.branding_rect: Optional[wx.Rect] = None
+        self.branding_rotated = False
+        if show_branding:
+            _max_brand = TERM_R * 12
+            if _is_left or _is_right:
+                bx = MARGIN if _is_left else term_cx + TERM_R + _brand_gap
+                bw = (term_cx - TERM_R - _brand_gap - MARGIN) if _is_left else _brand - _brand_gap
+                bh = min(_max_brand, self.total_height - 2 * MARGIN)
+                by = (self.total_height - bh) // 2
+                self.branding_rect = wx.Rect(bx, by, max(4, bw), bh)
+                self.branding_rotated = True
+            else:
+                strip_extra = top_extra if _is_top else bot_extra
+                bh = strip_extra - MARGIN // 2 - 4
+                by = (MARGIN // 2 + 2) if _is_top else (body_top + body_h + MARGIN // 2 + 2)
+                if _h_align == 'right':
+                    posts_left = min(p[0] for p in self._term_pos.values()) - TERM_R
+                    bx = body_left
+                    bw = min(_max_brand, posts_left - bx - 8)
+                else:
+                    posts_right = max(p[0] for p in self._term_pos.values()) + TERM_R
+                    bx = posts_right + 8
+                    bw = min(_max_brand, body_right - bx)
+                self.branding_rect = wx.Rect(bx, by, max(4, bw), max(4, bh))
+
+    def grid_xy(self, col: int, row: int) -> Tuple[int, int]:
+        return self.grid_left + (col - 1) * PITCH, self.grid_top + (row - 1) * PITCH
+
+    def _proto_nearest(self, px: float, py: float, include_extra: bool = True) -> Optional[Hole]:
+        spec = self.proto
+        best: Optional[Hole] = None
+        best_d = PITCH
+        col = int(round((px - self.grid_left) / PITCH)) + 1
+        row = int(round((py - self.grid_top) / PITCH)) + 1
+        col = max(1, min(spec.cols, col))
+        row = max(1, min(spec.rows, row))
+        hx, hy = self.grid_xy(col, row)
+        d = math.hypot(hx - px, hy - py)
+        if d < best_d:
+            best_d, best = d, GridHole(col, row)
+        if include_extra:
+            for t_name, xy in self._term_pos.items():
+                d = math.hypot(xy[0] - px, xy[1] - py)
+                if d < best_d:
+                    best_d, best = d, Terminal(t_name)
+            for (ref, pin), (mx, my) in self._module_pin_xy.items():
+                d = math.hypot(mx - px, my - py)
+                if d < best_d:
+                    best_d, best = d, ModulePin(ref=ref, pin=pin)
+        return best
+
+    def nearest_cut(self, px: float, py: float, axis: str) -> Optional[StripCut]:
+        """Track-cut target under (px, py): a hole cut when the pointer is on
+        a hole, a knife cut when it is on the strip between two holes."""
+        spec = self.proto
+        if spec is None:
+            return None
+        fx = (px - self.grid_left) / PITCH + 1
+        fy = (py - self.grid_top) / PITCH + 1
+        along, across = (fx, fy) if axis == 'h' else (fy, fx)
+        n_along = spec.cols if axis == 'h' else spec.rows
+        n_across = spec.rows if axis == 'h' else spec.cols
+        strip = int(round(across))
+        if not (1 <= strip <= n_across) or abs(across - strip) > 0.45:
+            return None
+        if along < 0.6 or along > n_along + 0.4:
+            return None
+        nearest = int(round(along))
+        if abs(along - nearest) <= 0.25 and 1 <= nearest <= n_along:
+            pos, at_hole = nearest, True
+        else:
+            pos, at_hole = int(math.floor(along)), False
+            if not (1 <= pos < n_along):
+                return None
+        col, row = (pos, strip) if axis == 'h' else (strip, pos)
+        return StripCut(col, row, at_hole)
+
+    def cut_xy(self, cut: StripCut, axis: str) -> Tuple[float, float]:
+        """Canvas centre of a cut (the hole, or midway to the next hole)."""
+        x, y = self.grid_xy(cut.col, cut.row)
+        if cut.at_hole:
+            return float(x), float(y)
+        if axis == 'h':
+            return x + PITCH / 2.0, float(y)
+        return float(x), y + PITCH / 2.0
 
     # ------------------------------------------------------------------
     # sunny-11: bespoke geometry (transposed portrait blocks + a landscape block)
@@ -897,6 +1100,16 @@ class CanvasLayout:
 
     def hole_xy(self, hole: Hole) -> Optional[Tuple[int, int]]:
         """Return (x, y) centre of a hole, or None if not renderable."""
+        if self.proto is not None:
+            if isinstance(hole, GridHole):
+                if not self.proto.contains(hole):
+                    return None
+                return self.grid_xy(hole.col, hole.row)
+            if isinstance(hole, Terminal):
+                return self._term_pos.get(hole.name)
+            if isinstance(hole, ModulePin):
+                return self._module_pin_xy.get((hole.ref, hole.pin))
+            return None
         if self.board_layout == 'sunny-11':
             return self._sunny11_hole_xy(hole)
         if isinstance(hole, TieHole):
@@ -938,6 +1151,8 @@ class CanvasLayout:
 
     def nearest_hole(self, px: int, py: int) -> Optional[Hole]:
         """Return the hole closest to canvas pixel (px, py), within snap radius."""
+        if self.proto is not None:
+            return self._proto_nearest(px, py, include_extra=True)
         if self.board_layout == 'sunny-11':
             return self._sunny11_nearest(px, py, include_extra=True)
         best: Optional[Hole] = None
@@ -1001,6 +1216,8 @@ class CanvasLayout:
 
     def nearest_probe_hole(self, px: int, py: int) -> Optional[Hole]:
         """Return the nearest TieHole or RailHole (no terminals), within snap radius."""
+        if self.proto is not None:
+            return self._proto_nearest(px, py, include_extra=False)
         if self.board_layout == 'sunny-11':
             return self._sunny11_nearest(px, py, include_extra=False)
         best: Optional[Hole] = None
@@ -1048,6 +1265,15 @@ class CanvasLayout:
         (via UnionFind) for the geometrically nearest point, rather than a
         single fixed anchor — e.g. so a ratsnest line can end at the nearest
         rail hole instead of always at a terminal binding post."""
+        if self.proto is not None:
+            for row in range(1, self.proto.rows + 1):
+                for col in range(1, self.proto.cols + 1):
+                    yield GridHole(col, row)
+            for t_name in self._term_pos:
+                yield Terminal(t_name)
+            for ref, pin in self._module_pin_xy:
+                yield ModulePin(ref=ref, pin=pin)
+            return
         if self.board_layout == 'sunny-11':
             yield from self._sunny11_all_holes()
             return
@@ -1330,7 +1556,7 @@ class BreadboardCanvas(wx.Panel):
         super().__init__(parent, style=wx.WANTS_CHARS)
         self.board = board
         self.netlist = netlist
-        self.layout = CanvasLayout(board.layout, 'left')
+        self.layout = CanvasLayout(board.layout, 'left', proto=board.proto)
 
         self.mode = MODE_SELECT
         self._wire_start: Optional[Hole] = None
@@ -1411,6 +1637,16 @@ class BreadboardCanvas(wx.Panel):
         self.branding_image: str = ''
         self.rail_style: str = 'solid_line'  # toggled via preferences
 
+        # Prototype boards (perfboard / stripboard) — appearance is set from prefs
+        self.wire_style: str = 'jumper'       # style for newly drawn wires (see WIRE_STYLES)
+        self.proto_pad_shape: str = 'round'   # 'round' | 'square'
+        self.proto_board_color: str = ''      # '' = per-board default (PROTO_BOARD_COLORS)
+        self.proto_finish: str = ''           # '' = per-board default: tin (perf) / copper (strip)
+        self.proto_labels: bool = True        # row letters / column numbers round the grid
+        self.proto_mount_holes: bool = True   # corner mounting holes
+        self._cut_hover: Optional[StripCut] = None   # cut under the pointer in MODE_CUT
+        self.on_status: Optional[callable] = None    # called(text) for short status-bar hints
+
         self._placing_probe: Optional[str] = None   # probe name pending placement
         self._probe_drag: bool = False              # True = drag-to-place (release to commit)
         self._probe_hover: Optional[Hole] = None    # hovered hole in probe mode
@@ -1472,7 +1708,8 @@ class BreadboardCanvas(wx.Panel):
     def rebuild_layout(self) -> None:
         """Rebuild CanvasLayout from current board.layout and stored prefs."""
         self.layout = CanvasLayout(self.board.layout, self.layout.binding_post_side,
-                                   self.show_branding)
+                                   self.show_branding, self.layout.rail_split,
+                                   self.layout.num_terminals, proto=self.board.proto)
         self._pan_initialized = False   # trigger re-fit on next paint
         self.Refresh()
 
@@ -1560,9 +1797,11 @@ class BreadboardCanvas(wx.Panel):
             ],
             'wires': [
                 {'h1': _hole_to_json(w.h1), 'h2': _hole_to_json(w.h2), 'color': w.color,
-                 **({'mid': list(w.mid_point)} if w.mid_point else {})}
+                 **({'mid': list(w.mid_point)} if w.mid_point else {}),
+                 **({'style': w.style} if w.style != 'jumper' else {})}
                 for w in b.wires
             ],
+            'cuts': sorted(c.to_json() for c in b.cuts),
             'probes': {
                 n: {
                     'hole': _hole_to_json(b.get_probe_hole(n)) if b.get_probe_hole(n) else None,
@@ -1589,6 +1828,9 @@ class BreadboardCanvas(wx.Panel):
             b._probe_nets[n] = ''
             b._probe_offsets[n] = (0, 0)
         b._module_positions.clear()
+        b.clear_cuts()
+        for c in snap.get('cuts', []):
+            b.add_cut(StripCut.from_json(c))
 
         for name, net in snap.get('terminals', {}).items():
             b.assign_terminal(name, net)
@@ -1600,7 +1842,8 @@ class BreadboardCanvas(wx.Panel):
                 led_color=p.get('led_color', ''),
             ))
         for w in snap.get('wires', []):
-            wire = b.add_wire(_hole_from_json(w['h1']), _hole_from_json(w['h2']), w['color'])
+            wire = b.add_wire(_hole_from_json(w['h1']), _hole_from_json(w['h2']), w['color'],
+                              style=w.get('style', 'jumper'))
             if 'mid' in w and len(w['mid']) == 2:
                 wire.mid_point = (int(w['mid'][0]), int(w['mid'][1]))
         for name, info in snap.get('probes', {}).items():
@@ -1672,6 +1915,7 @@ class BreadboardCanvas(wx.Panel):
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
+        self._cut_hover = None
         self._wire_start = None
         self._ghost = None
         self._place_pin1 = None
@@ -1787,6 +2031,8 @@ class BreadboardCanvas(wx.Panel):
     def begin_place(self, comp_def: ComponentDef, ref: str) -> None:
         """Called from the tray when a component card is clicked."""
         self._ghost = DragGhost(comp_def=comp_def, ref=ref)
+        if self.board.proto is not None:
+            self._ghost.flipped = default_turns(self.board, comp_def)
         self._place_pin1 = None
         self._ratsnest_notice_dismissed = ''   # allow this placement's own notice to show
         self.SetFocus()   # so key events (Escape) reach the canvas
@@ -1810,7 +2056,7 @@ class BreadboardCanvas(wx.Panel):
         if comp_def.pin_count == 2 and not comp_def.is_dip:
             self._ghost.anchor = anchor  # accept tie strip or power rail
         else:
-            self._ghost.anchor = anchor if isinstance(anchor, TieHole) else None
+            self._ghost.anchor = anchor if isinstance(anchor, (TieHole, GridHole)) else None
 
     def _on_ghost_track_timer(self, _evt) -> None:
         if self._ghost is None:
@@ -1878,12 +2124,12 @@ class BreadboardCanvas(wx.Panel):
                 self.Refresh()
                 return True
 
-        # Single-click placement (DIP, 3-pin, etc.) — anchor must be a tie hole
-        if not isinstance(clicked, TieHole):
+        # Single-click placement (DIP, 3-pin, etc.) — anchor must be a tie / grid hole
+        if not isinstance(clicked, (TieHole, GridHole)):
             return False
         flipped = self._ghost.flipped
         try:
-            pin_holes = self._resolve_pin_holes(comp_def, clicked, flipped)
+            pin_holes = self._resolve_pin_holes(comp_def, clicked, flipped, ref=ref)
         except (AssertionError, IndexError, KeyError):
             return False
         if not self._pin_holes_valid(pin_holes):
@@ -1897,6 +2143,130 @@ class BreadboardCanvas(wx.Panel):
             self.on_placed(ref)
         self.Refresh()
         return True
+
+    # ------------------------------------------------------------------
+    # Prototype boards: wire styles, track cuts, grid placement helpers
+    # ------------------------------------------------------------------
+
+    def _status(self, text: str) -> None:
+        if self.on_status:
+            self.on_status(text)
+
+    @staticmethod
+    def _bridge_ok(h1: Hole, h2: Hole) -> bool:
+        """Solder bridges only join neighbouring grid holes (incl. diagonal)."""
+        return (isinstance(h1, GridHole) and isinstance(h2, GridHole)
+                and max(abs(h1.col - h2.col), abs(h1.row - h2.row)) == 1)
+
+    def _wire_color_for_style(self, style: str) -> str:
+        if style == 'bare':
+            return '#c4c8cc'
+        if style == 'bridge':
+            return '#b9bdc2'
+        return self.next_wire_color()
+
+    def _cut_target(self, px: float, py: float) -> Optional[StripCut]:
+        """The cut a click at (px, py) would toggle, or None if not on a strip."""
+        if self.board.proto is None:
+            return None
+        cut = self.layout.nearest_cut(px, py, self.board.strip_axis())
+        if cut is None:
+            return None
+        h = GridHole(cut.col, cut.row)
+        if cut.at_hole:
+            if not self.board.is_strip_hole(h) and cut not in self.board.cuts:
+                return None
+        elif not self.board.has_strip_link(h, self.board.strip_next(h)) \
+                and cut not in self.board.cuts:
+            return None
+        return cut
+
+    def _toggle_cut_at(self, px: float, py: float) -> None:
+        cut = self._cut_target(px, py)
+        if cut is None:
+            if self.board.proto is not None and self.board.layout == 'perfboard' \
+                    and not self.board.bus_rows():
+                self._status('Plain perfboard pads are already isolated — '
+                             'track cuts apply to stripboard strips and bus rows.')
+            return
+        self.push_undo()
+        now = self.board.toggle_cut(cut)
+        where = repr(GridHole(cut.col, cut.row))
+        if cut.at_hole:
+            self._status(f'{"Cut" if now else "Removed cut"} at hole {where}')
+        else:
+            nxt = self.board.strip_next(GridHole(cut.col, cut.row))
+            self._status(f'{"Cut" if now else "Removed cut"} between {where} and {nxt!r}')
+        self._notify_board_changed()
+        self.Refresh()
+
+    def auto_cut_dips(self) -> int:
+        """Stripboard helper: cut every strip that runs between pins of a placed
+        DIP IC (the usual 'cut the tracks under the chip' step). Returns the
+        number of new cuts."""
+        if self.board.proto is None:
+            return 0
+        new_cuts = []
+        for placed in self.board.placements.values():
+            comp_def = ALL_DEFS.get(placed.type_id)
+            if comp_def is None or not comp_def.is_dip or comp_def.is_module:
+                continue
+            for cut in auto_dip_cuts(self.board, placed.pin_holes):
+                if cut not in self.board.cuts and cut not in new_cuts:
+                    new_cuts.append(cut)
+        if not new_cuts:
+            return 0
+        self.push_undo()
+        for cut in new_cuts:
+            self.board.add_cut(cut)
+        self._notify_board_changed()
+        self.Refresh()
+        return len(new_cuts)
+
+    def clear_cuts(self) -> int:
+        n = len(self.board.cuts)
+        if n:
+            self.push_undo()
+            self.board.clear_cuts()
+            self._notify_board_changed()
+            self.Refresh()
+        return n
+
+    def _dip_span(self, ref: Optional[str], comp_def: ComponentDef) -> int:
+        fp = ''
+        if ref and self.netlist:
+            nc = self.netlist.components.get(ref)
+            fp = getattr(nc, 'footprint', '') if nc else ''
+        return dip_row_span(comp_def, fp)
+
+    def _grid_anchor(self, placed: PlacedComponent, comp_def: ComponentDef) -> Optional[GridHole]:
+        pin = grid_anchor_pin(comp_def)
+        hole = placed.pin_holes.get(pin) if pin is not None else None
+        return hole if isinstance(hole, GridHole) else None
+
+    @staticmethod
+    def _dip_pin_side(hole: Hole, xy, dip_horiz: bool, bounds) -> Tuple[bool, bool]:
+        """(is_top, is_bot) for a DIP leg: which long edge of the body it sits
+        on. 'top' is the lower-coordinate edge along the row-crossing axis."""
+        if isinstance(hole, TieHole):
+            return hole.row in TOP_ROWS, hole.row in BOT_ROWS
+        if isinstance(hole, GridHole) and xy is not None:
+            x_min, x_max, y_min, y_max = bounds
+            if dip_horiz:
+                mid = (y_min + y_max) / 2.0
+                return xy[1] < mid, xy[1] > mid
+            mid = (x_min + x_max) / 2.0
+            return xy[0] < mid, xy[0] > mid
+        return False, False
+
+    @staticmethod
+    def _dip_is_horiz(pin_holes: Dict[int, Hole], flipped, xs, ys) -> bool:
+        """DIP body orientation. Grid boards know it exactly from the rotation
+        (narrow DIP-4/6 bodies can be taller than wide); breadboards keep the
+        upstream pixel-spread heuristic."""
+        if pin_holes and all(isinstance(h, GridHole) for h in pin_holes.values()):
+            return int(flipped) % 2 == 0
+        return (max(xs) - min(xs)) >= (max(ys) - min(ys))
 
     def _highlight_net_by_name(self, net_name: str) -> None:
         """Highlight all board holes belonging to the named schematic net."""
@@ -2119,7 +2489,8 @@ class BreadboardCanvas(wx.Panel):
             if self._ghost is not None and (
                     self._ghost.comp_def.pin_count != 2 or self._place_pin1 is None):
                 cd = self._ghost.comp_def
-                n_rots = 4 if (cd.is_module or (not cd.is_dip and cd.pin_count >= 3)) else 2
+                n_rots = 4 if (cd.is_module or (not cd.is_dip and cd.pin_count >= 3)
+                               or (self.board.proto is not None and cd.pin_count >= 3)) else 2
                 self._ghost.flipped = (self._ghost.flipped + 1) % n_rots
                 self.Refresh()
             elif self._selected_ref is not None:
@@ -2158,12 +2529,24 @@ class BreadboardCanvas(wx.Panel):
                     self._wire_start = hole
                 else:
                     if hole != self._wire_start:
-                        self.push_undo()
-                        self.board.add_wire(self._wire_start, hole,
-                                            color=self.next_wire_color())
-                        self._notify_board_changed()
+                        style = self.wire_style
+                        if style == 'bridge' and not self._bridge_ok(self._wire_start, hole):
+                            self._status('Solder bridges join two neighbouring holes only '
+                                         '— pick a hole next to the first one.')
+                            self.Refresh()
+                            return
+                        if self.board.wire_at(self._wire_start, hole) is None:
+                            self.push_undo()
+                            self.board.add_wire(self._wire_start, hole,
+                                                color=self._wire_color_for_style(style),
+                                                style=style)
+                            self._notify_board_changed()
                     self._wire_start = None
                     self.Refresh()
+            return
+
+        if self.mode == MODE_CUT:
+            self._toggle_cut_at(px, py)
             return
 
         if self.mode == MODE_PROBE and self._placing_probe:
@@ -2600,10 +2983,16 @@ class BreadboardCanvas(wx.Panel):
                 raise
         return result
 
-    def _resolve_pin_holes(self, comp_def: ComponentDef, anchor: TieHole, flipped,
-                            lenient: bool = False) -> Dict[int, Hole]:
+    def _resolve_pin_holes(self, comp_def: ComponentDef, anchor: Hole, flipped,
+                            lenient: bool = False, ref: Optional[str] = None) -> Dict[int, Hole]:
         """comp_def.place()/place_lenient(), routed through sunny-11's
-        multi-gutter DIP logic (_sunny11_place_dip) when applicable."""
+        multi-gutter DIP logic (_sunny11_place_dip) when applicable, or the
+        prototype-board grid placement for GridHole anchors."""
+        if isinstance(anchor, GridHole):
+            if self.board.proto is None:
+                raise KeyError('grid hole on a non-grid board')
+            return grid_place(comp_def, anchor, int(flipped), self.board.proto,
+                              span=self._dip_span(ref, comp_def), lenient=lenient)
         if (comp_def.is_dip and self.layout.board_layout == 'sunny-11'
                 and anchor.section in (0, 1)):
             return self._sunny11_place_dip(anchor, flipped, comp_def, lenient=lenient)
@@ -2628,6 +3017,19 @@ class BreadboardCanvas(wx.Panel):
         (px, py) — shared by the live drag preview (_on_motion) and the
         drop commit (_on_left_up) so both move the component the same way."""
         new_anchor = self.layout.nearest_hole(px, py)
+        if self.board.proto is not None and isinstance(new_anchor, GridHole) \
+                and all(isinstance(h, GridHole) for h in p.pin_holes.values()):
+            # Grid boards: rigid translation of every pin, so any orientation
+            # (rotated DIPs, diagonal resistors, …) survives the move.
+            ref_hole = p.pin_holes.get(1) or next(iter(p.pin_holes.values()))
+            dc_, dr_ = new_anchor.col - ref_hole.col, new_anchor.row - ref_hole.row
+            if dc_ or dr_:
+                moved = {pin: GridHole(h.col + dc_, h.row + dr_)
+                         for pin, h in p.pin_holes.items()
+                         if h.col + dc_ >= 1 and h.row + dr_ >= 1}
+                if len(moved) == len(p.pin_holes) and self._pin_holes_valid(moved):
+                    p.pin_holes = moved
+            return
         if comp_def.pin_count == 2 and not comp_def.is_dip:
             # Preserve orientation (diagonal or rail-connected) by keeping the
             # pixel offset between the two pins and snapping pin2 to the nearest
@@ -2650,7 +3052,7 @@ class BreadboardCanvas(wx.Panel):
                     pass
         elif isinstance(new_anchor, TieHole):
             try:
-                new_holes = self._resolve_pin_holes(comp_def, new_anchor, p.flipped)
+                new_holes = self._resolve_pin_holes(comp_def, new_anchor, p.flipped, ref=p.ref)
             except (AssertionError, IndexError, KeyError):
                 new_holes = None
             if new_holes is not None and self._pin_holes_valid(new_holes):
@@ -2926,6 +3328,8 @@ class BreadboardCanvas(wx.Panel):
             return
 
         self._update_ghost_follow(px, py)
+        if self.mode == MODE_CUT:
+            self._cut_hover = self._cut_target(px, py)
         if self.mode == MODE_PROBE:
             self._probe_hover = self.layout.nearest_probe_hole(px, py)
         if self.mode == MODE_NET_PROBE:
@@ -3000,6 +3404,12 @@ class BreadboardCanvas(wx.Panel):
             self.Refresh()
             return
 
+        if self.board.proto is not None and placed.pin_holes and \
+                all(isinstance(h, GridHole) for h in placed.pin_holes.values()):
+            self._rotate_on_grid(placed, comp_def)
+            self.Refresh()
+            return
+
         pin1 = placed.pin_holes.get(1)
         if not isinstance(pin1, TieHole):
             return
@@ -3064,6 +3474,40 @@ class BreadboardCanvas(wx.Panel):
         except (AssertionError, IndexError, KeyError):
             pass
         self.Refresh()
+
+    def _rotate_on_grid(self, placed: PlacedComponent, comp_def: ComponentDef) -> None:
+        """Rotate a placed part 90° CW on a perfboard / stripboard grid,
+        pivoting on its anchor pin (2-pin parts: on pin 1). Skips rotations
+        that would push a pin off the board."""
+        spec = self.board.proto
+        if comp_def.pin_count == 2 and not comp_def.is_dip:
+            p1, p2 = placed.pin_holes.get(1), placed.pin_holes.get(2)
+            if not (isinstance(p1, GridHole) and isinstance(p2, GridHole)):
+                return
+            dx, dy = p2.col - p1.col, p2.row - p1.row
+            for _ in range(3):
+                dx, dy = rotate_offset(dx, dy, 1)
+                cand = GridHole(p1.col + dx, p1.row + dy) \
+                    if p1.col + dx >= 1 and p1.row + dy >= 1 else None
+                if cand is not None and spec.contains(cand):
+                    placed.pin_holes = {1: p1, 2: cand}
+                    self._notify_board_changed()
+                    return
+            return
+        anchor = self._grid_anchor(placed, comp_def)
+        if anchor is None:
+            return
+        for step in range(1, 4):
+            turns = (int(placed.flipped) + step) % 4
+            try:
+                new_holes = grid_place(comp_def, anchor, turns, spec,
+                                       span=self._dip_span(placed.ref, comp_def))
+            except IndexError:
+                continue
+            placed.pin_holes = new_holes
+            placed.flipped = turns
+            self._notify_board_changed()
+            return
 
     # ------------------------------------------------------------------
     # Hit testing helpers
@@ -3278,7 +3722,7 @@ class BreadboardCanvas(wx.Panel):
         if not self._view_rotation:
             dc.SetUserScale(self._zoom, self._zoom)
             dc.SetDeviceOrigin(int(self._pan_x), int(self._pan_y))
-            self._draw_board(dc)
+            self._draw_board(dc, cache_ok=True)
             return
 
         # Rotated view: draw normally into an off-screen bitmap sized to the
@@ -3304,7 +3748,7 @@ class BreadboardCanvas(wx.Panel):
         mdc.SetUserScale(self._zoom, self._zoom)
         mdc.SetDeviceOrigin(int(self._pan_x), int(self._pan_y))
         try:
-            self._draw_board(mdc, include_net_labels=False)
+            self._draw_board(mdc, include_net_labels=False, cache_ok=True)
         except Exception:
             # Don't let a failed rotated-frame render silently blank the
             # canvas — log it (visible in the standalone console / KiCad's
@@ -3358,13 +3802,24 @@ class BreadboardCanvas(wx.Panel):
         self._draw_net_labels(dc)
         self._draw_ratsnest_notice(dc)
 
-    def _draw_board(self, dc: wx.DC, include_net_labels: bool = True) -> None:
+    def _draw_board(self, dc: wx.DC, include_net_labels: bool = True,
+                    cache_ok: bool = False) -> None:
         lay = self.layout
 
-        if self.show_baseboard:
+        if lay.proto is not None and cache_ok and self._can_cache_static():
+            # background + baseboard + bare board come from a cached bitmap
+            self._blit_proto_static(dc)
+            self._draw_proto_dynamic(dc)
+        elif lay.proto is not None:
+            if self.show_baseboard:
+                self._draw_baseboard(dc)
+            self._draw_board_proto(dc)
+        elif self.show_baseboard:
             self._draw_baseboard(dc)
 
-        if lay.board_layout == 'sunny-11':
+        if lay.proto is not None:
+            pass   # drawn above
+        elif lay.board_layout == 'sunny-11':
             self._draw_board_sunny11(dc)
         else:
             # Per-section board bodies, rails, holes
@@ -3378,10 +3833,14 @@ class BreadboardCanvas(wx.Panel):
             if lay.board_layout in ('triple', 'double_rails'):
                 self._draw_vert_rails(dc)
 
+        # Solder-side wiring (bare tinned wire, solder bridges) sits under the parts
+        self._draw_wires(dc, solder_side=True)
         self._draw_components(dc)
         if self._pin_drag_ref is not None:
             self._draw_pin_drag_preview(dc)
         self._draw_wires(dc)
+        if lay.proto is not None:
+            self._draw_cut_overlay(dc)
         if self._wire_end_drag_wire is not None:
             self._draw_wire_end_drag_preview(dc)
 
@@ -3401,7 +3860,7 @@ class BreadboardCanvas(wx.Panel):
             self._draw_wire_start_indicator(dc)
 
         self._draw_annotations(dc)
-        if lay.board_layout != 'sunny-11':
+        if lay.board_layout != 'sunny-11' and lay.proto is None:
             self._draw_column_labels(dc)
         self._draw_validation_icons(dc)
         self._draw_sim_overlay(dc)
@@ -4017,7 +4476,7 @@ class BreadboardCanvas(wx.Panel):
 
     def _wire_points(self, wire, xy1, xy2):
         """Return list of (x, y) points for drawing: 2 if straight, 3 if bent."""
-        if wire.mid_point:
+        if wire.mid_point and getattr(wire, 'style', 'jumper') != 'bridge':
             return [xy1, wire.mid_point, xy2]
         return [xy1, xy2]
 
@@ -4073,19 +4532,27 @@ class BreadboardCanvas(wx.Panel):
             pts.append(wx.Point(C[0], C[1]))
             dc.DrawLines(pts)
 
-    def _draw_wires(self, dc: wx.DC) -> None:
+    def _draw_wires(self, dc: wx.DC, solder_side: bool = False) -> None:
+        """solder_side=False draws insulated jumper wires (component side, on
+        top of the parts); solder_side=True draws bare wire and solder bridges
+        (under the parts)."""
         lay = self.layout
+        wires = [w for w in self.board.wires
+                 if (getattr(w, 'style', 'jumper') != 'jumper') == solder_side]
+        if solder_side:
+            self._draw_solder_side_wires(dc, wires)
+            return
         # Net-highlight halo: draw a fat cyan line behind each wire on the highlighted net
         if self._net_hl_holes:
             dc.SetPen(wx.Pen(wx.Colour('#00ccff'), 9))
-            for wire in self.board.wires:
+            for wire in wires:
                 if wire.h1 in self._net_hl_holes and wire.h2 in self._net_hl_holes:
                     xy1 = lay.hole_xy(wire.h1)
                     xy2 = lay.hole_xy(wire.h2)
                     if xy1 and xy2:
                         pts = self._wire_points(wire, xy1, xy2)
                         self._draw_wire_polyline(dc, pts, dc.GetPen())
-        for wire in self.board.wires:
+        for wire in wires:
             xy1 = lay.hole_xy(wire.h1)
             xy2 = lay.hole_xy(wire.h2)
             if xy1 is None or xy2 is None:
@@ -4118,6 +4585,384 @@ class BreadboardCanvas(wx.Panel):
                 dc.SetBrush(wx.Brush(wx.Colour('#ffffff')))
                 dc.SetPen(wx.Pen(wx.Colour(wire.color), 2))
                 dc.DrawCircle(hx, hy, 5)
+
+    def _draw_solder_side_wires(self, dc: wx.DC, wires) -> None:
+        """Bare tinned wire (thin silver run) and solder bridges (fat blob
+        joining two neighbouring pads)."""
+        lay = self.layout
+        gc = _make_gc(dc)
+        for wire in wires:
+            xy1 = lay.hole_xy(wire.h1)
+            xy2 = lay.hole_xy(wire.h2)
+            if xy1 is None or xy2 is None:
+                continue
+            pts = self._wire_points(wire, xy1, xy2)
+            selected = wire is self._selected_wire
+            hover = wire is self._hover_wire
+            on_net = bool(self._net_hl_holes) and wire.h1 in self._net_hl_holes \
+                and wire.h2 in self._net_hl_holes
+            bridge = wire.style == 'bridge'
+            halo = '#ff4444' if hover else ('#00ccff' if (selected or on_net) else None)
+            if halo:
+                self._draw_wire_polyline(dc, pts, wx.Pen(wx.Colour(halo), 14 if bridge else 8))
+            if bridge:
+                body_w, hi_w = 9, 3
+                body_c, edge_c, hi_c = '#aeb3b8', '#7d8288', '#eef1f4'
+            else:
+                body_w, hi_w = 3, 1
+                body_c, edge_c, hi_c = '#c4c8cc', '#6f747a', '#f4f6f8'
+            if gc is not None:
+                for width, colour in ((body_w + 2, edge_c), (body_w, body_c)):
+                    gc.SetPen(gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(colour)).Width(width)
+                                           .Cap(wx.CAP_ROUND).Join(wx.JOIN_ROUND)))
+                    path = gc.CreatePath()
+                    path.MoveToPoint(*pts[0])
+                    if len(pts) == 3:
+                        path.AddQuadCurveToPoint(pts[1][0], pts[1][1], pts[2][0], pts[2][1])
+                    else:
+                        path.AddLineToPoint(*pts[1])
+                    gc.StrokePath(path)
+                # specular highlight, offset up-left
+                gc.SetPen(gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(hi_c)).Width(hi_w)
+                                       .Cap(wx.CAP_ROUND)))
+                path = gc.CreatePath()
+                off = -1.5 if bridge else -0.6
+                path.MoveToPoint(pts[0][0] + off, pts[0][1] + off)
+                if len(pts) == 3:
+                    path.AddQuadCurveToPoint(pts[1][0] + off, pts[1][1] + off,
+                                             pts[2][0] + off, pts[2][1] + off)
+                else:
+                    path.AddLineToPoint(pts[1][0] + off, pts[1][1] + off)
+                gc.StrokePath(path)
+            else:
+                self._draw_wire_polyline(dc, pts, wx.Pen(wx.Colour(edge_c), body_w + 2))
+                self._draw_wire_polyline(dc, pts, wx.Pen(wx.Colour(body_c), body_w))
+            if not bridge:
+                # solder joints at both ends
+                dc.SetBrush(wx.Brush(wx.Colour('#b9bdc2')))
+                dc.SetPen(wx.Pen(wx.Colour('#7d8288'), 1))
+                for x, y in (xy1, xy2):
+                    dc.DrawCircle(int(x), int(y), 4)
+            if selected and not bridge:
+                hx, hy = wire.mid_point if wire.mid_point else (
+                    (xy1[0] + xy2[0]) // 2, (xy1[1] + xy2[1]) // 2)
+                dc.SetBrush(wx.Brush(wx.Colour('#ffffff')))
+                dc.SetPen(wx.Pen(wx.Colour('#6f747a'), 2))
+                dc.DrawCircle(int(hx), int(hy), 5)
+
+    # ------------------------------------------------------------------
+    # Prototype boards (perfboard / stripboard)
+    # ------------------------------------------------------------------
+
+    def _proto_colors(self) -> Tuple[wx.Colour, wx.Colour, wx.Colour]:
+        """(board, copper, copper edge) colours for the current board."""
+        layout = self.board.layout
+        board_hex = self.proto_board_color or PROTO_BOARD_COLORS.get(layout, '#2f6b3f')
+        finish = self.proto_finish or ('copper' if layout == 'stripboard' else 'tin')
+        pad_hex, edge_hex = PROTO_FINISHES.get(finish, PROTO_FINISHES['tin'])
+        board_c = wx.Colour(board_hex)
+        if not board_c.IsOk():
+            board_c = wx.Colour(PROTO_BOARD_COLORS.get(layout, '#2f6b3f'))
+        return board_c, wx.Colour(pad_hex), wx.Colour(edge_hex)
+
+    @staticmethod
+    def _shade(c: wx.Colour, delta: int) -> wx.Colour:
+        clamp = lambda v: max(0, min(255, v))
+        return wx.Colour(clamp(c.Red() + delta), clamp(c.Green() + delta), clamp(c.Blue() + delta))
+
+    def _strip_segments(self) -> List[Tuple[GridHole, GridHole]]:
+        """(first, last) hole of every piece of factory copper strip, before cuts."""
+        b = self.board
+        spec = b.proto
+        segs: List[Tuple[GridHole, GridHole]] = []
+        if b.layout == 'stripboard':
+            if b.strip_axis() == 'h':
+                lines = [[GridHole(c, r) for c in range(1, spec.cols + 1)]
+                         for r in range(1, spec.rows + 1)]
+            else:
+                lines = [[GridHole(c, r) for r in range(1, spec.rows + 1)]
+                         for c in range(1, spec.cols + 1)]
+        else:
+            lines = [[GridHole(c, r) for c in range(1, spec.cols + 1)] for r in b.bus_rows()]
+        for line in lines:
+            start = line[0]
+            for a, nxt in zip(line, line[1:]):
+                if not b.has_strip_link(a, nxt):
+                    segs.append((start, a))
+                    start = nxt
+            segs.append((start, line[-1]))
+        return segs
+
+    def _proto_geometry(self) -> dict:
+        """Static copper/drill rectangles for the current board, cached until
+        the board, its spec, the layout or the pad shape change."""
+        lay = self.layout
+        b = self.board
+        key = (id(b), b.layout, b.proto, lay.grid_left, lay.grid_top, self.proto_pad_shape)
+        cached = getattr(self, '_proto_geo_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        spec = b.proto
+        half = PITCH // 2 - 1
+        sw = PROTO_STRIP_W
+        strips, strip_holes = [], set()
+        for first, last in self._strip_segments():
+            x0, y0 = lay.grid_xy(first.col, first.row)
+            x1, y1 = lay.grid_xy(last.col, last.row)
+            if y0 == y1:
+                strips.append((x0 - half, y0 - sw // 2, x1 - x0 + 2 * half, sw))
+            else:
+                strips.append((x0 - sw // 2, y0 - half, sw, y1 - y0 + 2 * half))
+            for c in range(first.col, last.col + 1):
+                for r in range(first.row, last.row + 1):
+                    strip_holes.add((c, r))
+        pads, drills = [], []
+        pr, dr = PROTO_PAD_R, PROTO_DRILL_R
+        for row in range(1, spec.rows + 1):
+            for col in range(1, spec.cols + 1):
+                x, y = lay.grid_xy(col, row)
+                drills.append((x - dr, y - dr, 2 * dr + 1, 2 * dr + 1))
+                if b.layout == 'perfboard' and (col, row) not in strip_holes:
+                    pads.append((x - pr, y - pr, 2 * pr + 1, 2 * pr + 1))
+        geo = {'strips': strips, 'pads': pads, 'drills': drills}
+        self._proto_geo_cache = (key, geo)
+        return geo
+
+    def _can_cache_static(self) -> bool:
+        return getattr(self, 'proto_static_cache', True)
+
+    def _proto_static_key(self) -> tuple:
+        lay = self.layout
+        b = self.board
+        return (id(lay), lay.grid_left, lay.grid_top, lay.total_width(), lay.total_height,
+                lay.num_terminals, b.layout, b.proto, self.proto_pad_shape, self.proto_board_color,
+                self.proto_finish, self.proto_labels, self.proto_mount_holes,
+                self.show_baseboard, self.baseboard_color, self.show_branding,
+                self.branding_image)
+
+    def _blit_proto_static(self, dc: wx.DC) -> None:
+        """Draw the background, baseboard and bare prototype board from a
+        bitmap cached for the current zoom / pan / target size. Thousands of
+        pads and drills cost ~50 ms to stroke with cairo on every mouse move;
+        the cache makes a repaint a single blit."""
+        w, h = dc.GetSize()
+        sx, sy = dc.GetUserScale()
+        origin = dc.GetDeviceOrigin()
+        ox, oy = origin.x, origin.y
+        try:
+            scale = float(dc.GetContentScaleFactor()) or 1.0
+        except Exception:
+            scale = 1.0
+        key = (w, h, scale, round(sx, 6), ox, oy, self._proto_static_key())
+        cached = getattr(self, '_proto_static_cache', None)
+        if cached is None or cached[0] != key:
+            # HiDPI (GTK/macOS content scale 2): build the bitmap at the
+            # target's backing scale so the blit stays pixel-sharp.
+            bmp = wx.Bitmap()
+            bmp.CreateWithDIPSize(wx.Size(max(1, w), max(1, h)), scale)
+            mdc = wx.MemoryDC(bmp)
+            mdc.SetBackground(wx.Brush(wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE)))
+            mdc.Clear()
+            mdc.SetUserScale(sx, sy)
+            mdc.SetDeviceOrigin(ox, oy)
+            if self.show_baseboard:
+                self._draw_baseboard(mdc)
+            self._draw_proto_static(mdc)
+            mdc.SelectObject(wx.NullBitmap)
+            cached = (key, bmp)
+            self._proto_static_cache = cached
+        dc.SetUserScale(1.0, 1.0)
+        dc.SetDeviceOrigin(0, 0)
+        dc.DrawBitmap(cached[1], 0, 0)
+        dc.SetUserScale(sx, sy)
+        dc.SetDeviceOrigin(ox, oy)
+
+    def _draw_board_proto(self, dc: wx.DC) -> None:
+        """Uncached full draw (exports, scaled displays)."""
+        self._draw_proto_static(dc)
+        self._draw_proto_dynamic(dc)
+
+    def _draw_proto_static(self, dc: wx.DC) -> None:
+        """Bare board: body, mounting holes, labels, copper, drills."""
+        lay = self.layout
+        spec = lay.proto
+        b = self.board
+        board_c, cu_c, cu_edge = self._proto_colors()
+        drill_c = self._shade(board_c, -70)
+        lum = 0.299 * board_c.Red() + 0.587 * board_c.Green() + 0.114 * board_c.Blue()
+        silk_c = wx.Colour('#f2f2ea') if lum < 140 else wx.Colour('#3a3020')
+
+        # --- Board body ---
+        dc.SetBrush(wx.Brush(board_c))
+        dc.SetPen(wx.Pen(self._shade(board_c, -45), 2))
+        dc.DrawRoundedRectangle(lay.body_rect, 6)
+        inner = wx.Rect(lay.body_rect)
+        inner.Deflate(3, 3)
+        dc.SetBrush(_transparent_brush())
+        dc.SetPen(wx.Pen(self._shade(board_c, 18), 1))
+        dc.DrawRoundedRectangle(inner, 5)
+
+        # --- Corner mounting holes ---
+        if self.proto_mount_holes:
+            r = lay.body_rect
+            inset = PROTO_EDGE // 2 - 2
+            for cx, cy in ((r.GetLeft() + inset, r.GetTop() + inset),
+                           (r.GetRight() - inset, r.GetTop() + inset),
+                           (r.GetLeft() + inset, r.GetBottom() - inset),
+                           (r.GetRight() - inset, r.GetBottom() - inset)):
+                dc.SetBrush(wx.Brush(cu_c))
+                dc.SetPen(wx.Pen(cu_edge, 1))
+                dc.DrawCircle(cx, cy, PROTO_MOUNT_R + 3)
+                dc.SetBrush(wx.Brush(drill_c))
+                dc.SetPen(wx.Pen(self._shade(drill_c, -20), 1))
+                dc.DrawCircle(cx, cy, PROTO_MOUNT_R)
+
+        # --- Row / column labels (silkscreen) ---
+        bus = b.bus_rows()
+        bus_colour = {}
+        for i, row in enumerate(bus):
+            # per edge: outermost strip '+' (red), next '-' (blue)
+            per_edge = spec.bus_rows
+            plus = (i % max(1, per_edge)) == 0
+            if lum < 140:   # dark board: lighter tints stay legible
+                bus_colour[row] = '#ff8080' if plus else '#8fb8ff'
+            else:
+                bus_colour[row] = '#c02020' if plus else '#2050c0'
+        if self.proto_labels:
+            dc.SetFont(wx.Font(6, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+            gx0, gy0 = lay.grid_xy(1, 1)
+            gx1, gy1 = lay.grid_xy(spec.cols, spec.rows)
+            for col in range(1, spec.cols + 1):
+                x, _ = lay.grid_xy(col, 1)
+                label = str(col)
+                tw, th = dc.GetTextExtent(label)
+                if spec.cols > 40 and col % 5 and col != 1:
+                    continue
+                dc.SetTextForeground(silk_c)
+                dc.DrawText(label, x - tw // 2, gy0 - PITCH + 1 - th // 2)
+                dc.DrawText(label, x - tw // 2, gy1 + PITCH - 1 - th // 2)
+            for row in range(1, spec.rows + 1):
+                _, y = lay.grid_xy(1, row)
+                label = grid_row_label(row)
+                tw, th = dc.GetTextExtent(label)
+                dc.SetTextForeground(wx.Colour(bus_colour.get(row, silk_c)))
+                dc.DrawText(label, gx0 - PITCH - tw // 2 + 2, y - th // 2)
+                dc.DrawText(label, gx1 + PITCH - tw // 2 - 2, y - th // 2)
+
+        geo = self._proto_geometry()
+        sw = PROTO_STRIP_W
+
+        # --- Copper: strips (stripboard / bus rows) ---
+        if geo['strips']:
+            dc.SetBrush(wx.Brush(cu_c))
+            dc.SetPen(wx.Pen(cu_edge, 1))
+            for rect in geo['strips']:
+                dc.DrawRoundedRectangle(*rect, 3)
+
+        # --- Copper: isolated pads (perfboard) ---
+        pads = geo['pads']
+        if b.layout == 'perfboard':
+            if pads:
+                if self.proto_pad_shape == 'square':
+                    dc.DrawRectangleList(pads, wx.Pen(cu_edge, 1), wx.Brush(cu_c))
+                else:
+                    dc.DrawEllipseList(pads, wx.Pen(cu_edge, 1), wx.Brush(cu_c))
+
+        # --- Drill holes ---
+        dc.DrawEllipseList(geo['drills'], wx.Pen(self._shade(drill_c, -25), 1), wx.Brush(drill_c))
+
+    def _draw_proto_dynamic(self, dc: wx.DC) -> None:
+        """Per-paint layer over the bare board: highlight rings, track cuts,
+        solder joints."""
+        lay = self.layout
+        spec = lay.proto
+        b = self.board
+        board_c, cu_c, cu_edge = self._proto_colors()
+        drill_c = self._shade(board_c, -70)
+        sw = PROTO_STRIP_W
+
+        # --- Net-highlight / validation rings (drawn as halos round the pads) ---
+        for hole in self._net_hl_holes:
+            if isinstance(hole, GridHole):
+                xy = lay.hole_xy(hole)
+                if xy:
+                    dc.SetBrush(_transparent_brush())
+                    dc.SetPen(wx.Pen(wx.Colour('#00ccff'), 3))
+                    dc.DrawCircle(xy[0], xy[1], PROTO_PAD_R + 2)
+        for hole, kind in self._highlighted_holes.items():
+            if isinstance(hole, GridHole):
+                xy = lay.hole_xy(hole)
+                if xy:
+                    colour = '#ff4444' if kind == IssueKind.SHORT else '#ffaa00'
+                    dc.SetBrush(_transparent_brush())
+                    dc.SetPen(wx.Pen(wx.Colour(colour), 3))
+                    dc.DrawCircle(xy[0], xy[1], PROTO_PAD_R + 2)
+
+        # --- Track cuts (copper removed) ---
+        axis = b.strip_axis()
+        cut_fill = self._shade(board_c, -12)
+        for cut in b.cuts:
+            cx, cy = lay.cut_xy(cut, axis)
+            dc.SetPen(wx.Pen(self._shade(board_c, -40), 1))
+            dc.SetBrush(wx.Brush(cut_fill))
+            if cut.at_hole:
+                dc.DrawCircle(int(cx), int(cy), sw // 2 + 2)
+            elif axis == 'h':
+                dc.DrawRectangle(int(cx) - 2, int(cy) - sw // 2 - 1, 5, sw + 2)
+            else:
+                dc.DrawRectangle(int(cx) - sw // 2 - 1, int(cy) - 2, sw + 2, 5)
+
+        # spot-face cuts removed the drill's copper too: redraw the bare drill
+        dr = PROTO_DRILL_R
+        for cut in b.cuts:
+            if cut.at_hole and spec.contains(GridHole(cut.col, cut.row)):
+                x, y = lay.grid_xy(cut.col, cut.row)
+                dc.SetBrush(wx.Brush(drill_c))
+                dc.SetPen(wx.Pen(self._shade(drill_c, -25), 1))
+                dc.DrawEllipse(x - dr, y - dr, 2 * dr + 1, 2 * dr + 1)
+
+        # --- Solder joints on occupied holes ---
+        occupied = {h for h in b.occupied_holes() if isinstance(h, GridHole)}
+        for w in b.wires:
+            if w.style == 'jumper':
+                occupied.update(h for h in (w.h1, w.h2) if isinstance(h, GridHole))
+        cut_holes = {(c.col, c.row) for c in b.cuts if c.at_hole}
+        joints = []
+        for h in occupied:
+            if (h.col, h.row) in cut_holes or not spec.contains(h):
+                continue   # no copper left to solder to
+            x, y = lay.grid_xy(h.col, h.row)
+            joints.append((x - 4, y - 4, 9, 9))
+        if joints:
+            dc.DrawEllipseList(joints, wx.Pen(wx.Colour('#80858b'), 1), wx.Brush(wx.Colour('#c3c7cc')))
+            dots = [(x + 2, y + 2, 5, 5) for x, y, _w, _h in joints]
+            dc.DrawEllipseList(dots, wx.Pen(wx.Colour('#6a6e73'), 1), wx.Brush(wx.Colour('#8d9298')))
+
+    def _draw_cut_overlay(self, dc: wx.DC) -> None:
+        """Thin red outline over every track cut — drawn above the parts so
+        cuts hidden under an IC body stay visible — plus the hover preview in
+        Cut mode."""
+        lay = self.layout
+        axis = self.board.strip_axis()
+        sw = PROTO_STRIP_W
+
+        def outline(cut, colour, width):
+            cx, cy = lay.cut_xy(cut, axis)
+            dc.SetBrush(_transparent_brush())
+            dc.SetPen(wx.Pen(wx.Colour(colour), width))
+            if cut.at_hole:
+                dc.DrawCircle(int(cx), int(cy), sw // 2 + 3)
+            elif axis == 'h':
+                dc.DrawRectangle(int(cx) - 3, int(cy) - sw // 2 - 2, 7, sw + 4)
+            else:
+                dc.DrawRectangle(int(cx) - sw // 2 - 2, int(cy) - 3, sw + 4, 7)
+
+        for cut in self.board.cuts:
+            outline(cut, '#e03030', 1)
+        if self.mode == MODE_CUT and self._cut_hover is not None:
+            exists = self._cut_hover in self.board.cuts
+            outline(self._cut_hover, '#ffffff' if exists else '#ff2020', 3)
+            outline(self._cut_hover, '#ff2020' if exists else '#ffd000', 1)
 
     def _draw_components(self, dc: wx.DC) -> None:
         for ref, placed in self.board.placements.items():
@@ -4173,7 +5018,7 @@ class BreadboardCanvas(wx.Panel):
             # _init_sunny11), so the same DIP comes out tall/vertical there —
             # detect which from the real resolved pixel spread (as the TO-92
             # ghost/body code already does) rather than assuming column=x.
-            dip_horiz = (x_max - x_min) >= (y_max - y_min)
+            dip_horiz = self._dip_is_horiz(placed.pin_holes, placed.flipped, xs, ys)
             if dip_horiz:
                 body_rect = wx.Rect(x_min - 4, y_min - 2, x_max - x_min + 8, y_max - y_min + 4)
             else:
@@ -4191,8 +5036,7 @@ class BreadboardCanvas(wx.Panel):
                 if xy is None:
                     continue
                 hx, hy = xy
-                is_top = isinstance(hole, TieHole) and hole.row in TOP_ROWS
-                is_bot = isinstance(hole, TieHole) and hole.row in BOT_ROWS
+                is_top, is_bot = self._dip_pin_side(hole, xy, dip_horiz, (x_min, x_max, y_min, y_max))
                 if dip_horiz:
                     if is_top:
                         dc.DrawRectangle(hx - 1, body_rect.GetTop() - 6, 3, 7)
@@ -4226,7 +5070,7 @@ class BreadboardCanvas(wx.Panel):
                     else:
                         dc.SetBrush(wx.Brush('#ffffff'))
                         dc.SetPen(wx.Pen('#333333', 1))
-                    p1_is_top = isinstance(pin1_hole, TieHole) and pin1_hole.row in TOP_ROWS
+                    p1_is_top = self._dip_pin_side(pin1_hole, pin1_xy, dip_horiz, (x_min, x_max, y_min, y_max))[0]
                     if dip_horiz:
                         dot_x = pin1_xy[0]
                         dot_y = body_rect.GetY() + 12 if p1_is_top else body_rect.GetBottom() - 12
@@ -4260,8 +5104,7 @@ class BreadboardCanvas(wx.Panel):
                         label = fn_map.get(pin_num) or str(pin_num)
                         tw, th = gc_lbl.GetTextExtent(label)
                         hx, hy = float(xy[0]), float(xy[1])
-                        is_top = isinstance(hole, TieHole) and hole.row in TOP_ROWS
-                        is_bot = isinstance(hole, TieHole) and hole.row in BOT_ROWS
+                        is_top, is_bot = self._dip_pin_side(hole, xy, dip_horiz, (x_min, x_max, y_min, y_max))
                         if not is_top and not is_bot:
                             continue
                         gc_lbl.PushState()
@@ -4293,8 +5136,7 @@ class BreadboardCanvas(wx.Panel):
                         label = fn_map.get(pin_num) or str(pin_num)
                         tw, th = dc.GetTextExtent(label)
                         hx, hy = xy
-                        is_top = isinstance(hole, TieHole) and hole.row in TOP_ROWS
-                        is_bot = isinstance(hole, TieHole) and hole.row in BOT_ROWS
+                        is_top, is_bot = self._dip_pin_side(hole, xy, dip_horiz, (x_min, x_max, y_min, y_max))
                         if dip_horiz:
                             if is_top:
                                 dc.DrawText(label, hx - tw // 2, body_rect.GetTop() + 2)
@@ -4316,8 +5158,7 @@ class BreadboardCanvas(wx.Panel):
                     label = str(pin_num)
                     tw, th = dc.GetTextExtent(label)
                     hx, hy = xy
-                    is_top = isinstance(hole, TieHole) and hole.row in TOP_ROWS
-                    is_bot = isinstance(hole, TieHole) and hole.row in BOT_ROWS
+                    is_top, is_bot = self._dip_pin_side(hole, xy, dip_horiz, (x_min, x_max, y_min, y_max))
                     if dip_horiz:
                         if is_top:
                             dc.DrawText(label, hx - tw // 2, body_rect.GetTop() + 2)
@@ -6372,7 +7213,8 @@ class BreadboardCanvas(wx.Panel):
         # Lenient resolution: a pin running off the edge of the board (e.g.
         # placing a wide DIP near column 1) shouldn't blank the ratsnest for
         # every other pin that's still on-board — show what we can.
-        pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped, lenient=True)
+        pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped, lenient=True,
+                                            ref=ghost.ref)
         result = {}
         for pin, hole in pin_holes.items():
             xy = lay.hole_xy(hole)
@@ -6387,13 +7229,20 @@ class BreadboardCanvas(wx.Panel):
         return the canvas position of whichever is geometrically closest to
         `from_xy`. Mirrors how the PCB editor's ratsnest snaps to the nearest
         point on an already-existing track rather than the original pad."""
+        groups = getattr(uf, '_groups_cache', None)
+        if groups is None:
+            # root -> members, built once per UnionFind (one per paint): a hole
+            # absent from the UnionFind is an isolated singleton, so scanning
+            # the groups is equivalent to scanning every hole on the layout.
+            groups = {}
+            for h in list(uf._parent):
+                groups.setdefault(uf.find(h), []).append(h)
+            uf._groups_cache = groups
         root = uf.find(anchor)
         fx, fy = from_xy
         best_xy: Optional[Tuple[int, int]] = None
         best_d: Optional[float] = None
-        for hole in self.layout.all_holes():
-            if uf.find(hole) != root:
-                continue
+        for hole in groups.get(root) or (anchor,):
             xy = self.layout.hole_xy(hole)
             if xy is None:
                 continue
@@ -6690,7 +7539,8 @@ class BreadboardCanvas(wx.Panel):
                 gc.DrawRoundedRectangle(fx - half_w, fy - half_h, 2 * half_w, 2 * half_h, 3.0)
             return
         try:
-            pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped)
+            pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped,
+                                                ref=ghost.ref)
         except (AssertionError, IndexError, KeyError):
             return
         if not self._pin_holes_valid(pin_holes):
@@ -6857,7 +7707,7 @@ class BreadboardCanvas(wx.Panel):
             # every other layout), so a DIP ghost there is tall/vertical
             # instead of wide/horizontal — detect which from the real
             # resolved pixel spread rather than assuming column=x.
-            dip_horiz = (max(xs) - min(xs)) >= (max(ys) - min(ys))
+            dip_horiz = self._dip_is_horiz(pin_holes, ghost.flipped, xs, ys)
             if comp_def.is_dip and not dip_horiz:
                 body_rect = wx.Rect(min(xs) - 6, min(ys) - 4,
                                     max(xs) - min(xs) + 12, max(ys) - min(ys) + 8)
@@ -6874,8 +7724,7 @@ class BreadboardCanvas(wx.Panel):
                     if xy is None:
                         continue
                     hx, hy = xy
-                    is_top = isinstance(hole, TieHole) and hole.row in TOP_ROWS
-                    is_bot = isinstance(hole, TieHole) and hole.row in BOT_ROWS
+                    is_top, is_bot = self._dip_pin_side(hole, xy, dip_horiz, (min(xs), max(xs), min(ys), max(ys)))
                     if dip_horiz:
                         if is_top:
                             dc.DrawRectangle(hx - 1, body_rect.GetTop() - 6, 3, 7)
@@ -6903,7 +7752,7 @@ class BreadboardCanvas(wx.Panel):
                 dc.SetBrush(wx.Brush('#ffffff'))
                 dc.SetPen(wx.Pen('#333333', 1))
                 if comp_def.is_dip:
-                    p1_is_top = isinstance(p1_hole, TieHole) and p1_hole.row in TOP_ROWS
+                    p1_is_top = self._dip_pin_side(p1_hole, p1_xy, dip_horiz, (min(xs), max(xs), min(ys), max(ys)))[0]
                     if dip_horiz:
                         dot_x = p1_xy[0]
                         dot_y = body_rect.GetY() + 12 if p1_is_top else body_rect.GetBottom() - 12

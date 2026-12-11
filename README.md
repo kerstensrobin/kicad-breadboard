@@ -96,6 +96,7 @@ Use **Simulate** for DC operating point analysis, or open **KiScope** for transi
 
 ## Features
 
+- Perfboards and stripboards of any size, with cuttable strips, solder bridges and bare-wire links (see [Perfboard & stripboard](#perfboard--stripboard))
 - Renders a breadboard in seven configurable sizes: mini (170 holes), half (400), full (830), double (2× full stacked), triple (3× full with vertical power rails), double rails (2× full with vertical power rails on both sides), or Sunny-11 (two portrait tie-blocks side by side over a landscape tie-block, with independent V1–V4 supply rails and 5 binding posts)
 - Parses a KiCad netlist and shows all placeable components in a side tray — **any U-prefix IC with an even pin count is supported automatically**, even if it is not in the built-in list (555 timers, 74xx logic gates, CD4xxx, counters, shift registers, …)
 - Two-step placement for 2-pin components: click pin 1, then click pin 2; diagonal placement and power-rail connections are preserved when the component is moved later
@@ -118,6 +119,48 @@ Use **Simulate** for DC operating point analysis, or open **KiScope** for transi
 - SPICE DC operating point simulation (`.op`) from the breadboard view; assigned source terminals are pre-filled from schematic voltage sources where possible
 - Transient simulation for VSIN-based schematics, with waveform thumbnails on the board and a dedicated **KiScope** oscilloscope window
 - Preferences dialog (`File → Preferences…`) controls instruments, display, board layout, binding posts, split rails, and export format; settings can be saved as defaults
+
+---
+
+## Perfboard & stripboard
+
+Besides breadboards, the board can be a **perfboard** or a **stripboard (Veroboard)**. Pick it under **File → Preferences → Board → Size / layout**. Validation, ratsnest, simulation, instruments, export and sessions work the same as on a breadboard.
+
+<img src="images/perfboard.png" alt="Perfboard with bus strips, solder bridges, bare wire and jumpers" width="634">
+<img src="images/stripboard.png" alt="Stripboard with strips cut under an op-amp" width="670">
+
+- **Perfboard**: a 2-layer grid of isolated plated-through pads, optionally with 1–2 continuous bus strips along the top and bottom edges.
+- **Stripboard**: parallel copper strips across the hole grid. They run horizontally or vertically, either continuous or split every 2–5 holes (3 gives TriPad-style boards).
+
+The **Prototype board** column in Preferences sets:
+
+| Setting | Description |
+|---|---|
+| Columns × rows | 4×4 to 120×120 holes (0.1" pitch); presets Mini 24×10, Small 30×20, Euro-half 39×31, Eurocard 63×39, Large 50×70 |
+| Strip direction / pattern | Stripboard: horizontal or vertical strips; continuous or N-hole segments |
+| Bus strips | Perfboard: 0–2 bus rows along the top and bottom edges, labelled red/blue |
+| Pad shape, copper finish, board colour | Round or square pads; tin, copper or gold; any laminate colour |
+| Labels, mounting holes | Row letters / column numbers (holes are named like `C12`), corner mounting holes |
+
+You can change the board size or strip direction with parts placed. Parts that still fit are carried over, and anything that would fall off the edge is listed in the status bar.
+
+**Placing parts.** Parts snap to the grid with their real pin spacing. DIP row spacing comes from the footprint (`_W7.62mm` / `_W15.24mm`). **R** and right-click rotate in 90° steps and skip rotations that would leave the board. On a horizontal stripboard, multi-pin parts start rotated so that their pins land on different strips.
+
+**Connections.** The wire-style drop-down next to the Wire tool offers:
+
+| Style | Meaning | Rule |
+|---|---|---|
+| Jumper | Insulated wire on the component side | Any two holes |
+| Bare wire | Tinned wire on the solder side, drawn under the parts | Any two holes |
+| Solder bridge | Blob joining neighbouring pads | Adjacent holes only (diagonals allowed) |
+
+**Cutting tracks.** The **Cut** tool (**X**) works on stripboard strips and perfboard bus strips:
+
+- Click a hole to spot-face it, which isolates the hole and breaks the strip on both sides.
+- Click between two holes for a knife cut, which breaks the strip only there.
+- Click a cut again to remove it.
+
+**Cut strips under ICs** (toolbar / **Board** menu) cuts every strip between the pin rows of each placed DIP, and **Board → Remove all track cuts** clears them. Cuts are covered by undo/redo, sessions and validation: a missing cut shows up as a short and an extra one as an open.
 
 ---
 
@@ -199,6 +242,9 @@ The tray card for each transistor shows its current pinout (e.g. **C-B-E** or **
 | Net highlight | Highlight a schematic net by clicking a hole or the MARK column in the net list |
 | Ratsnest | Toggle dashed hint lines to matching schematic-net pins while placing a component or wire |
 | Wire | Draw a jumper wire; use the colour picker to auto-cycle or fix wire colour |
+| Wire style | *Perf/stripboard:* jumper, bare wire (solder side) or solder bridge (adjacent holes) |
+| Cut track | *Stripboard / perfboard bus strips:* click a hole or the gap between holes to cut the copper |
+| Cut under ICs | *Stripboard:* cut every strip between the pin rows of each placed DIP |
 | Delete | Delete components, wires, probes, or annotations |
 | Drawing tools | Add line, rectangle, circle, text, or text-box annotations |
 | Validate | Check if the breadboard matches the schematic |
@@ -215,10 +261,11 @@ The tray card for each transistor shows its current pinout (e.g. **C-B-E** or **
 |---|---|
 | W | Wire mode |
 | D | Delete mode |
+| X | Cut-track mode (perf/stripboard) |
 | R | Rotate / flip component (during placement or when selected) |
 | Esc | Back to Select / Move mode |
 | Del / Backspace | Delete selected component, wire, probe, or annotation |
-| Right-click on DIP | Rotate 180° |
+| Right-click on DIP | Rotate 180° (breadboard) / 90° (perf/stripboard) |
 | Right-click on binding post | Assign to schematic net |
 | Ctrl+O | Open netlist |
 | Ctrl+S | Save session |
@@ -264,7 +311,7 @@ Open **File → Preferences…** to configure the plugin. Settings take effect i
 
 | Setting | Description |
 |---|---|
-| Size / layout | `Mini` (170 holes, no rails) · `Half` (400 holes) · `Full` (830 holes) · `Double` (2× full stacked) · `Triple` (3× full + vertical rails) · `Double Rails` (2× full + side rails) · `Sunny-11` (dual-rail portrait style, fixed 5 binding posts) |
+| Size / layout | `Perfboard` · `Stripboard` (set up in the *Prototype board* column, see [Perfboard & stripboard](#perfboard--stripboard)) · `Mini` (170 holes, no rails) · `Half` (400 holes) · `Full` (830 holes) · `Double` (2× full stacked) · `Triple` (3× full + vertical rails) · `Double Rails` (2× full + side rails) · `Sunny-11` (dual-rail portrait style, fixed 5 binding posts) |
 | Split power rails | Electrically disconnect each power rail in the middle |
 | Binding posts side | Position of the binding posts: `Left`, `Right`, top left/centre/right, or bottom left/centre/right |
 | Number of binding posts | Show 2, 3, or 4 posts, where the layout has room |
@@ -367,6 +414,23 @@ Or simply **copy** the `plugins/breadboard/` folder into the scripting plugins d
 pip install wxPython
 cd /path/to/kicad-breadboard
 python -m plugins.breadboard.standalone path/to/circuit.net
+```
+
+</details>
+
+<details>
+<summary>Tests</summary>
+
+```bash
+python3 tests/test_protoboard.py          # perf/stripboard model: grid, strips, cuts, placement, sessions (no wx needed)
+
+# GUI checks run off-screen through the real canvas/window code (needs wxPython,
+# e.g. KiCad's bundled one); renders go to tests/gui/out/
+cd tests/gui
+python3 -B harness.py perf strip bb       # render perfboard, stripboard, vertical strips, breadboard
+python3 -B harness.py interact            # drive the mouse/key handlers: place, rotate, drag, wire styles, cuts, undo, sessions
+python3 -B cache_check.py                 # cached vs uncached board paint, 1x and 2x scale
+python3 -B perf_check.py                  # repaint timings on large boards
 ```
 
 </details>
