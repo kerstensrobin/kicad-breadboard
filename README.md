@@ -153,6 +153,22 @@ If your schematic uses the standard KiCad libraries, the plugin picks up your co
 
 **Passives & discretes** — resistors (with colour bands), capacitors (film and electrolytic), inductors, diodes, Zener diodes, LEDs, potentiometers, and common SPST/SPDT/SP3T switches are recognised.
 
+**Voltage regulators** — LM317, LM338 and LM350 in TO-220 support placement and wiring validation, including T/AT and `/NOPB` values and KiCad's `*_TO220` / `*_TO-220` symbols. Fixed positive 78xx regulators (7805, 7806, 7808, 7809, 7810, 7812, 7815, 7818, 7824; bare, L, LM and MC prefixes) are also recognised with common C/CT/CV/T/ACV suffixes. With the marked face toward you and leads down:
+
+| Family | Pin 1 | Pin 2 | Pin 3 | Tab |
+|---|---|---|---|---|
+| LM317 / LM338 / LM350 | ADJ | OUT | IN | OUT |
+| Positive 78xx | IN | GND | OUT | GND |
+
+Explicit non-TO-220 packages, 78Lxx/78Mxx and negative 79xx regulators are outside this support. Built-in simplified regulator models support DC and transient SPICE checks. Pinout references: [TI LM317](https://www.ti.com/lit/ds/symlink/lm317.pdf), [TI LM338](https://www.ti.com/lit/ds/symlink/lm338.pdf), [TI LM350](https://www.ti.com/lit/ds/symlink/lm350-n.pdf), [ST L78](https://www.st.com/resource/en/datasheet/l78.pdf).
+
+The regulator models use ngspice behavioral pass-current sources, with input current drawn from the IN pin. Adjustable parts use a 1.25 V reference and 50 µA adjustment current; 78xx parts derive their fixed voltage from the part value or symbol and use a 5 mA ground current. An unknown or contradictory 78xx rating is skipped with a warning. All models use an illustrative fixed 2 V dropout and ideal current clamps (LM317: 1.5 A, LM338: 5 A, LM350: 3 A, 78xx: 1 A), not manufacturer-characterized limits. The output sources current only; it does not actively sink an externally driven output.
+
+These are teaching/checking models, not manufacturer macromodels: minimum-load behavior, thermal shutdown, SOA/foldback, reverse-current protection, frequency response, loop stability, noise, PSRR and device-specific startup timing are not modeled. Output-capacitor charging and discharging follow the simplified pass-current model and external circuit. Each simulated regulator reports a model-limit warning. Explicit external SPICE model references remain blocked rather than being silently replaced. Behavioral-source syntax follows the [ngspice manual](https://ngspice.sourceforge.io/docs/ngspice-manual.pdf).
+
+Run regression tests with `python3 -m unittest discover -s tests -v`. Electrical tests exercise the generated circuits through ngspice and skip when neither its shared library nor executable is installed; detection and netlist-builder tests still run.
+
+
 **Transistors** — every BJT, JFET, and MOSFET in the standard `Device:`, `Transistor_BJT:`, and `Transistor_FET:` libraries is supported, whether you use a generic symbol (`Device:NPN`) or a specific part number (`Transistor_BJT:BC547`, `Transistor_BJT:BD140`, …). Detection checks the symbol name, KiCad's `Sim.Device` SPICE field, and the component description, so a part is recognised even if its description has no "NPN"/"PNP" wording. Parts whose schematic pin numbering isn't the default C-B-E (KiCad's `Sim.Pins` field says otherwise) are wired to the correct physical holes automatically instead of being placed with swapped pins.
 
 **ICs** — any U-prefix component with an even pin count is placed as a DIP IC. The following op-amps additionally show named pin labels: TL081 (DIP-8), RC4558 (DIP-8), TL084 (DIP-14), and OPAMP / KiCad Simulation_SPICE (DIP-6, labelled "SIM").
