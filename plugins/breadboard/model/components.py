@@ -17,6 +17,8 @@ Pin numbering follows the standard KiCad symbol convention for each part.
 """
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -324,6 +326,25 @@ PMOS = ComponentDef(
     pin_names={1: 'G', 2: 'S', 3: 'D'},
     color='#404040',
 )
+
+# ---------------------------------------------------------------------------
+# TO-220 regulators: marked face toward viewer, leads down. All use
+# consecutive 2.54 mm holes; the electrical pin order depends on the family.
+def _make_to220_regulator(type_id: str, pin_names: Dict[int, str]) -> ComponentDef:
+    return ComponentDef(
+        type_id=type_id,
+        display_name=f'{type_id} (TO-220)',
+        ref_prefix='U',
+        pin_offsets={1: PinOffset(0), 2: PinOffset(1), 3: PinOffset(2)},
+        pin_names=pin_names,
+        color='#404040',
+    )
+
+# Adjustable regulators: tab is OUT. Fixed positive 78xx: tab is GND.
+LM317 = _make_to220_regulator('LM317', {1: 'ADJ', 2: 'OUT', 3: 'IN'})
+LM338 = _make_to220_regulator('LM338', {1: 'ADJ', 2: 'OUT', 3: 'IN'})
+LM350 = _make_to220_regulator('LM350', {1: 'ADJ', 2: 'OUT', 3: 'IN'})
+REGULATOR_78XX = _make_to220_regulator('78xx', {1: 'IN', 2: 'GND', 3: 'OUT'})
 
 # ---------------------------------------------------------------------------
 # TO-92 pinout variants.
@@ -789,6 +810,7 @@ ALL_DEFS: Dict[str, ComponentDef] = {
         DIODE, ZENER, LED,
         POTENTIOMETER,
         NPN_BJT, PNP_BJT, JFET_N, JFET_P, BS170, NMOS, PMOS,
+        LM317, LM338, LM350, REGULATOR_78XX,
         TL081, RC4558, TL084, OPAMP_SPICE,
         ARDUINO_NANO, ARDUINO_UNO,
         TEENSY_41,
@@ -886,6 +908,31 @@ def guess_type_id(ref: str, value: str, symbol: str, lib: str = '',
     d = description.upper()
     sim_device = (properties or {}).get('Sim.Device', '').upper()
     sim_pins = (properties or {}).get('Sim.Pins', '')
+
+    # Match whole part names rather than substrings (LM3509 is unrelated).
+    # A package-qualified symbol takes precedence over a generic value: never
+    # silently map TO-3, TO-92, SOT-223, etc. to the TO-220 physical layout.
+    candidates = (s.rsplit(':', 1)[-1], v)
+    for family in ('LM317', 'LM338', 'LM350'):
+        relevant = [name for name in candidates
+                    if re.match(rf'{family}(?![0-9])', name)]
+        if relevant:
+            pattern = rf'{family}(?:A?T?(?:[/_]NOPB)?|_TO-?220)'
+            if pin_count > 3 or any(not re.fullmatch(pattern, name)
+                                    for name in relevant):
+                return None
+            return family
+
+    # Full-current positive 78xx parts only. 78Lxx/78Mxx and negative 79xx
+    # are separate families and may have different packages or pin orders.
+    fixed = [name for name in candidates
+             if re.match(r'(?:L|LM|MC)?78[0-9]{2}(?![0-9])', name)]
+    if fixed:
+        pattern = (r'(?:L|LM|MC)?78(?:05|06|08|09|10|12|15|18|24)'
+                   r'(?:A?C[VT]?|T)?(?:[/_]NOPB|_TO-?220)?')
+        if pin_count > 3 or any(not re.fullmatch(pattern, name) for name in fixed):
+            return None
+        return '78xx'
 
     # Board modules — all KiCad variants map to a single standard layout.
     # Arduino Uno R3: 32-pin symbol; symbol name contains "UNO".
