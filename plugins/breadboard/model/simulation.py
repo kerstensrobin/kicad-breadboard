@@ -372,7 +372,55 @@ _MODELS = """\
 .model JFET_P PJF (VTO=2 BETA=1e-3 LAMBDA=1e-4)
 .model NMOS NMOS (VTO=2 KP=2e-5 LAMBDA=0.01 GAMMA=0.37)
 .model PMOS PMOS (VTO=-2 KP=2e-5 LAMBDA=0.01 GAMMA=0.37)
+* Simplified positive regulator: IN, OUT, reference (ADJ or GND).
+* Pass current comes from IN, never from an independent output supply.
+* 2 V fixed dropout, 100 A/V error gain, ideal constant current clamp.
+* No thermal/SOA, minimum-load, reverse-protection or control-loop model.
+.subckt BB_REG IN OUT REF params: SET=1.25 ILIM=1.5 BIAS=50u
+Bpass IN OUT I=max(0,min({ILIM},100*(max(0,min({SET},V(IN,REF)-2))-V(OUT,REF))))
+Bbias IN REF I={BIAS}*max(0,min(1,V(IN,REF)/3))
+Rbleed OUT REF 1G
+.ends BB_REG
 """
+
+_REGULATOR_LIMITS = {'LM317': 1.5, 'LM338': 5.0, 'LM350': 3.0, '78xx': 1.0}
+_REGULATOR_WARNING = (
+    'simplified regulator model: fixed 2 V dropout and ideal current clamp; '
+    'no thermal/SOA, minimum-load, reverse-protection or loop-stability modeling'
+)
+
+
+def _fixed_regulator_voltage(value: str, symbol: str = '') -> Optional[int]:
+    """Resolve a supported 78xx output from value or symbol, never guess 5 V.
+
+    Reject contradictory ratings rather than silently using the wrong voltage.
+    """
+    ratings = set()
+    pattern = (r'(?:L|LM|MC)?78(05|06|08|09|10|12|15|18|24)'
+               r'(?:A?C[VT]?|T)?(?:[/_]NOPB|_TO-?220)?')
+    for name in (value, symbol.rsplit(':', 1)[-1]):
+        match = re.fullmatch(pattern, name.strip().upper())
+        if match:
+            ratings.add(int(match.group(1)))
+    return next(iter(ratings)) if len(ratings) == 1 else None
+
+
+def _regulator_element_line(ref: str, type_id: str, pins: Dict[int, str],
+                            value: str, symbol: str) -> Optional[str]:
+    if not {1, 2, 3}.issubset(pins):
+        return None
+    if type_id == '78xx':
+        voltage = _fixed_regulator_voltage(value, symbol)
+        if voltage is None:
+            return None
+        vin, vout, reference = pins[1], pins[3], pins[2]
+        bias = '5m'
+    else:
+        voltage = 1.25
+        vin, vout, reference = pins[3], pins[2], pins[1]
+        bias = '50u'
+    return (f'X{ref}  {vin}  {vout}  {reference}  BB_REG'
+            f' SET={voltage} ILIM={_REGULATOR_LIMITS[type_id]:g} BIAS={bias}')
 
 # Model names defined in _MODELS.
 _BUILTIN_MODELS = frozenset({
@@ -452,13 +500,16 @@ def _mosfet_element_line(ref: str, type_id: str, p, model_name: str) -> Optional
 
 def _element_line(ref: str, type_id: str,
                   pins: Dict[int, str],   # pin_num → spice_node
-                  value: str) -> Optional[str]:
+                  value: str, symbol: str = '') -> Optional[str]:
     """
     Return a SPICE element line for the given component, or None if unsupported.
 
     pins maps pin_number → SPICE node name.
     """
     tid = type_id
+
+    if tid in _REGULATOR_LIMITS:
+        return _regulator_element_line(ref, tid, pins, value, symbol)
 
     def p(n: int) -> str:
         return pins.get(n, 'NC')
@@ -563,13 +614,21 @@ def _build_component_lines(
         nl_comp = netlist.components.get(ref)
         value = nl_comp.value if nl_comp else '1'
 
-        element = _element_line(ref, placed.type_id, pin_nodes, value)
+        symbol = nl_comp.symbol if nl_comp else ''
+        element = _element_line(ref, placed.type_id, pin_nodes, value, symbol)
         if element is None:
-            warnings.append(f'{ref} ({placed.type_id}): no SPICE model — skipped')
+            if placed.type_id in _REGULATOR_LIMITS:
+                reason = ('requires pins 1, 2 and 3' if not {1, 2, 3}.issubset(pin_nodes)
+                          else 'unknown or conflicting 78xx output rating')
+                warnings.append(f'{ref} ({placed.type_id}): {reason} — skipped')
+            else:
+                warnings.append(f'{ref} ({placed.type_id}): no SPICE model — skipped')
             lines.append(f'* skipped: {ref} ({placed.type_id}) — no model')
         else:
             lines.append(element)
             component_count += 1
+            if placed.type_id in _REGULATOR_LIMITS:
+                warnings.append(f'{ref} ({placed.type_id}): {_REGULATOR_WARNING}')
 
     return lines, component_count, node_map, warnings
 
@@ -836,6 +895,7 @@ def _find_ngspice_lib() -> Optional[ctypes.CDLL]:
         candidates = [
             'libngspice.dylib',
             '/Applications/KiCad/KiCad.app/Contents/Frameworks/libngspice.dylib',
+            '/Applications/KiCad/KiCad.app/Contents/Frameworks/libngspice.0.dylib',
         ]
     elif sys.platform == 'win32':
         candidates = ['ngspice.dll', 'libngspice-0.dll']
