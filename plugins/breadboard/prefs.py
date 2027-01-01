@@ -35,7 +35,18 @@ class Preferences:
     num_terminals: int = 3             # number of binding-post terminals shown (2, 3, or 4)
     export_format: str = 'png'         # 'png' or 'svg'
     board_layout: str = 'full'         # 'mini', 'half', 'full', 'double', 'triple',
-                                        # 'double_rails', 'sunny-11'
+                                        # 'double_rails', 'sunny-11', 'perfboard', 'stripboard'
+    # --- Prototype boards (perfboard / stripboard) ---
+    proto_cols: int = 30               # holes across (x)
+    proto_rows: int = 20               # holes down (y)
+    strip_dir: str = 'h'               # stripboard strips: 'h' horizontal, 'v' vertical
+    strip_segment: int = 0             # stripboard: 0 continuous, N = N-hole pieces (3 = TriPad)
+    perf_bus_rows: int = 0             # perfboard: bus strips along top & bottom edge (0-2 each)
+    proto_pad_shape: str = 'round'     # perfboard pads: 'round' or 'square'
+    proto_board_color: str = ''        # '' = default (green perfboard / tan stripboard)
+    proto_finish: str = ''             # '' = default; 'tin', 'copper' or 'gold'
+    proto_labels: bool = True          # row letters / column numbers
+    proto_mount_holes: bool = True     # corner mounting holes
     binding_post_side: str = 'left'    # 'left', 'right', 'top', 'bottom'
     show_baseboard: bool = True        # draw a baseboard behind the breadboard(s)
     baseboard_color: str = '#3d6fa8'   # baseboard fill colour
