@@ -100,6 +100,9 @@ from .model import (
     ARDUINO_UNO_FN_NAMES,
 )
 
+from .model.text_geometry import rotate_point
+from .model.annotation_geometry import textbox_layout
+
 # ---------------------------------------------------------------------------
 # Layout constants (pixels)
 # ---------------------------------------------------------------------------
@@ -208,6 +211,7 @@ class DrawText:
     x: float; y: float; text: str
     color: str = '#222222'; font_size: int = 11
     bold: bool = False; italic: bool = False
+    angle: int = 0
 
 @dataclass
 class DrawCircle:
@@ -223,6 +227,7 @@ class DrawTextBox:
     fill: bool = True; fill_color: str = '#fffbe6'
     font_size: int = 10; bold: bool = False; italic: bool = False
     text_color: str = '#222222'
+    angle: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1179,7 @@ class _TextPropsDialog(wx.Dialog):
     """Properties dialog for text annotations."""
 
     def __init__(self, parent, *, text='', color='#222222',
-                 font_size=11, bold=False, italic=False):
+                 font_size=11, bold=False, italic=False, angle=0):
         super().__init__(parent, title='Text annotation',
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         gs = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
@@ -1183,6 +1188,11 @@ class _TextPropsDialog(wx.Dialog):
         gs.Add(wx.StaticText(self, label='Text:'), flag=wx.ALIGN_CENTER_VERTICAL)
         self._text = wx.TextCtrl(self, value=text, size=(220, -1))
         gs.Add(self._text, flag=wx.EXPAND)
+
+        gs.Add(wx.StaticText(self, label='Rotation (degrees):'), flag=wx.ALIGN_CENTER_VERTICAL)
+        self._angle = wx.SpinCtrl(self, value=str(int(angle) % 360), min=0, max=359,
+                                  size=_ANNOTATION_SPIN_SIZE)
+        gs.Add(self._angle, flag=wx.ALIGN_LEFT | wx.ALIGN_CENTER_VERTICAL)
 
         gs.Add(wx.StaticText(self, label='Font size:'), flag=wx.ALIGN_CENTER_VERTICAL)
         self._size = wx.SpinCtrl(self, value=str(font_size), min=6, max=72,
@@ -1212,6 +1222,10 @@ class _TextPropsDialog(wx.Dialog):
         self._text.SetFocus()
 
     @property
+    def angle(self) -> int:
+        return self._angle.GetValue()
+
+    @property
     def text(self) -> str:
         return self._text.GetValue().strip()
 
@@ -1237,7 +1251,7 @@ class _TextBoxPropsDialog(wx.Dialog):
 
     def __init__(self, parent, *, text='', color='#333333', width=1,
                  fill=True, fill_color='#fffbe6',
-                 font_size=10, bold=False, italic=False, text_color='#222222'):
+                 font_size=10, bold=False, italic=False, text_color='#222222', angle=0):
         super().__init__(parent, title='Text box',
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         gs = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
@@ -1247,6 +1261,11 @@ class _TextBoxPropsDialog(wx.Dialog):
         self._text = wx.TextCtrl(self, value=text, size=(220, 60),
                                  style=wx.TE_MULTILINE)
         gs.Add(self._text, flag=wx.EXPAND)
+
+        gs.Add(wx.StaticText(self, label='Rotation (degrees):'), flag=wx.ALIGN_CENTER_VERTICAL)
+        self._angle = wx.SpinCtrl(self, value=str(int(angle) % 360), min=0, max=359,
+                                  size=_ANNOTATION_SPIN_SIZE)
+        gs.Add(self._angle, flag=wx.ALIGN_LEFT | wx.ALIGN_CENTER_VERTICAL)
 
         gs.Add(wx.StaticText(self, label='Font size:'), flag=wx.ALIGN_CENTER_VERTICAL)
         self._size = wx.SpinCtrl(self, value=str(font_size), min=6, max=72,
@@ -1299,6 +1318,10 @@ class _TextBoxPropsDialog(wx.Dialog):
         self.SetSizerAndFit(sizer)
         self.CentreOnParent()
         self._text.SetFocus()
+
+    @property
+    def angle(self) -> int:
+        return self._angle.GetValue()
 
     @property
     def text(self) -> str:        return self._text.GetValue()
@@ -1504,7 +1527,7 @@ class BreadboardCanvas(wx.Panel):
         if isinstance(a, DrawText):
             return {'kind': 'text', 'x': a.x, 'y': a.y, 'text': a.text,
                     'color': a.color, 'font_size': a.font_size,
-                    'bold': a.bold, 'italic': a.italic}
+                    'bold': a.bold, 'italic': a.italic, 'angle': a.angle}
         if isinstance(a, DrawCircle):
             return {'kind': 'circle', 'cx': a.cx, 'cy': a.cy, 'r': a.r,
                     'color': a.color, 'width': a.width,
@@ -1514,7 +1537,7 @@ class BreadboardCanvas(wx.Panel):
                     'text': a.text, 'color': a.color, 'width': a.width,
                     'fill': a.fill, 'fill_color': a.fill_color,
                     'font_size': a.font_size, 'bold': a.bold, 'italic': a.italic,
-                    'text_color': a.text_color}
+                    'text_color': a.text_color, 'angle': a.angle}
         return {}
 
     @staticmethod
@@ -1530,7 +1553,8 @@ class BreadboardCanvas(wx.Panel):
         if k == 'text':
             return DrawText(d['x'], d['y'], d['text'],
                             d.get('color', '#222222'), d.get('font_size', 11),
-                            d.get('bold', False), d.get('italic', False))
+                            d.get('bold', False), d.get('italic', False),
+                            int(d.get('angle', 0)) % 360)
         if k == 'circle':
             return DrawCircle(d['cx'], d['cy'], d['r'],
                               d.get('color', '#333333'), d.get('width', 2),
@@ -1542,7 +1566,8 @@ class BreadboardCanvas(wx.Panel):
                                fill_color=d.get('fill_color', '#fffbe6'),
                                font_size=d.get('font_size', 10), bold=d.get('bold', False),
                                italic=d.get('italic', False),
-                               text_color=d.get('text_color', '#222222'))
+                               text_color=d.get('text_color', '#222222'),
+                               angle=int(d.get('angle', 0)) % 360)
         return None
 
     def _board_snapshot(self) -> dict:
@@ -2122,6 +2147,8 @@ class BreadboardCanvas(wx.Panel):
                 n_rots = 4 if (cd.is_module or (not cd.is_dip and cd.pin_count >= 3)) else 2
                 self._ghost.flipped = (self._ghost.flipped + 1) % n_rots
                 self.Refresh()
+            elif self._selected_ann_idx is not None and self._rotate_text_annotation(self._selected_ann_idx):
+                pass
             elif self._selected_ref is not None:
                 self._flip_component(self._selected_ref)
         elif key in (wx.WXK_DELETE, wx.WXK_BACK):
@@ -2255,7 +2282,7 @@ class BreadboardCanvas(wx.Panel):
                             'color': dlg.color, 'width': dlg.line_width,
                             'fill': dlg.fill, 'fill_color': dlg.fill_color,
                             'font_size': dlg.font_size, 'bold': dlg.bold,
-                            'italic': dlg.italic, 'text_color': dlg.text_color,
+                            'italic': dlg.italic, 'text_color': dlg.text_color, 'angle': dlg.angle,
                         })
                         if dlg.text:
                             self.push_undo()
@@ -2264,7 +2291,7 @@ class BreadboardCanvas(wx.Panel):
                                 color=dlg.color, width=dlg.line_width,
                                 fill=dlg.fill, fill_color=dlg.fill_color,
                                 font_size=dlg.font_size, bold=dlg.bold,
-                                italic=dlg.italic, text_color=dlg.text_color))
+                                italic=dlg.italic, text_color=dlg.text_color, angle=dlg.angle))
                     dlg.Destroy()
                 self._draw_start = None
                 self._draw_preview = None
@@ -2333,14 +2360,15 @@ class BreadboardCanvas(wx.Panel):
                                    color=self._text_defaults['color'],
                                    font_size=self._text_defaults['font_size'],
                                    bold=self._text_defaults['bold'],
-                                   italic=self._text_defaults['italic'])
+                                   italic=self._text_defaults['italic'],
+                                   angle=self._text_defaults.get('angle', 0))
             if dlg.ShowModal() == wx.ID_OK and dlg.text:
                 self._text_defaults.update({'color': dlg.color, 'font_size': dlg.font_size,
-                                            'bold': dlg.bold, 'italic': dlg.italic})
+                                            'bold': dlg.bold, 'italic': dlg.italic, 'angle': dlg.angle})
                 self.push_undo()
                 self._annotations.append(DrawText(px, py, dlg.text,
                     color=dlg.color, font_size=dlg.font_size,
-                    bold=dlg.bold, italic=dlg.italic))
+                    bold=dlg.bold, italic=dlg.italic, angle=dlg.angle))
                 self._selected_ann_idx = len(self._annotations) - 1
                 self.set_mode(MODE_SELECT)
             dlg.Destroy()
@@ -2517,7 +2545,7 @@ class BreadboardCanvas(wx.Panel):
             dlg.Destroy()
         elif isinstance(ann, DrawText):
             dlg = _TextPropsDialog(self.GetTopLevelParent(), text=ann.text, color=ann.color,
-                                   font_size=ann.font_size, bold=ann.bold, italic=ann.italic)
+                                   font_size=ann.font_size, bold=ann.bold, italic=ann.italic, angle=ann.angle)
             if dlg.ShowModal() == wx.ID_OK and dlg.text:
                 self.push_undo()
                 ann.text = dlg.text
@@ -2525,13 +2553,14 @@ class BreadboardCanvas(wx.Panel):
                 ann.font_size = dlg.font_size
                 ann.bold = dlg.bold
                 ann.italic = dlg.italic
+                ann.angle = dlg.angle
             dlg.Destroy()
         elif isinstance(ann, DrawTextBox):
             dlg = _TextBoxPropsDialog(self.GetTopLevelParent(),
                                       text=ann.text, color=ann.color, width=ann.width,
                                       fill=ann.fill, fill_color=ann.fill_color,
                                       font_size=ann.font_size, bold=ann.bold,
-                                      italic=ann.italic, text_color=ann.text_color)
+                                      italic=ann.italic, text_color=ann.text_color, angle=ann.angle)
             if dlg.ShowModal() == wx.ID_OK:
                 self.push_undo()
                 ann.text = dlg.text
@@ -2542,6 +2571,7 @@ class BreadboardCanvas(wx.Panel):
                 ann.font_size = dlg.font_size
                 ann.bold = dlg.bold
                 ann.italic = dlg.italic
+                ann.angle = dlg.angle
                 ann.text_color = dlg.text_color
             dlg.Destroy()
         self.Refresh()
@@ -2956,6 +2986,9 @@ class BreadboardCanvas(wx.Panel):
 
     def _on_right_down(self, evt: wx.MouseEvent) -> None:
         px, py = self._board_pos(*evt.GetPosition())
+        annotation = self._ann_at(px, py)
+        if self.mode == MODE_SELECT and annotation is not None and self._rotate_text_annotation(annotation):
+            return
         # Right-click on a binding post terminal → net assignment menu
         if self.on_terminal_right_click and self.show_binding_posts:
             for t_name, (tx, ty) in self.layout._term_pos.items():
@@ -2981,6 +3014,17 @@ class BreadboardCanvas(wx.Panel):
         if self.HasCapture():
             self.ReleaseMouse()
         self.Refresh()
+
+    def _rotate_text_annotation(self, index):
+        ann = self._annotations[index]
+        if not isinstance(ann, (DrawText, DrawTextBox)):
+            return False
+        self.push_undo()
+        ann.angle = (ann.angle + 90) % 360
+        self._selected_ann_idx = index
+        self._notify_board_changed()
+        self.Refresh()
+        return True
 
     def _flip_component(self, ref: str) -> None:
         """Flip/rotate a placed component (modules: mirror left/right; DIP: rotate
@@ -3197,9 +3241,13 @@ class BreadboardCanvas(wx.Panel):
                 if abs(dist - ann.r) < tol:
                     return i
             elif isinstance(ann, DrawText):
-                char_w, line_h = 7, 14
-                tw = len(ann.text) * char_w
-                if ann.x <= px <= ann.x + tw and ann.y <= py <= ann.y + line_h:
+                dc = wx.ClientDC(self)
+                dc.SetFont(wx.Font(ann.font_size, wx.FONTFAMILY_DEFAULT,
+                                   wx.FONTSTYLE_ITALIC if ann.italic else wx.FONTSTYLE_NORMAL,
+                                   wx.FONTWEIGHT_BOLD if ann.bold else wx.FONTWEIGHT_NORMAL))
+                tw, th = dc.GetTextExtent(ann.text)
+                lx, ly = rotate_point(px-ann.x, py-ann.y, -ann.angle)
+                if -tol <= lx <= tw+tol and -tol <= ly <= th+tol:
                     return i
             elif isinstance(ann, DrawTextBox):
                 x1, y1 = min(ann.x1, ann.x2), min(ann.y1, ann.y2)
@@ -7122,7 +7170,7 @@ class BreadboardCanvas(wx.Panel):
                 dc.SetFont(wx.Font(ann.font_size, wx.FONTFAMILY_DEFAULT, style, weight))
                 dc.SetTextForeground(wx.Colour(color))
                 dc.SetBackgroundMode(wx.TRANSPARENT)
-                dc.DrawText(ann.text, int(ann.x), int(ann.y))
+                dc.DrawRotatedText(ann.text, int(ann.x), int(ann.y), ann.angle)
             elif isinstance(ann, DrawTextBox):
                 bx = int(min(ann.x1, ann.x2)); by = int(min(ann.y1, ann.y2))
                 bw = int(abs(ann.x2 - ann.x1)); bh = int(abs(ann.y2 - ann.y1))
@@ -7133,37 +7181,7 @@ class BreadboardCanvas(wx.Panel):
                     dc.SetBrush(_transparent_brush())
                 dc.SetPen(wx.Pen(wx.Colour(border_color), ann.width))
                 dc.DrawRectangle(bx, by, bw, bh)
-                # Draw wrapped text inside with padding
-                PAD = 4
-                if ann.text and bw > PAD * 2 and bh > PAD * 2:
-                    weight = wx.FONTWEIGHT_BOLD   if ann.bold   else wx.FONTWEIGHT_NORMAL
-                    style  = wx.FONTSTYLE_ITALIC  if ann.italic else wx.FONTSTYLE_NORMAL
-                    dc.SetFont(wx.Font(ann.font_size, wx.FONTFAMILY_DEFAULT, style, weight))
-                    dc.SetTextForeground(wx.Colour('#ff4444' if is_hover else ann.text_color))
-                    dc.SetBackgroundMode(wx.TRANSPARENT)
-                    _, line_h = dc.GetTextExtent('Ag')
-                    max_w = bw - PAD * 2
-                    ty = by + PAD
-                    for raw_line in ann.text.split('\n'):
-                        words = raw_line.split(' ') if raw_line else ['']
-                        cur = ''
-                        for word in words:
-                            test = (cur + ' ' + word).lstrip() if cur else word
-                            tw, _ = dc.GetTextExtent(test)
-                            if tw > max_w and cur:
-                                dc.DrawText(cur, bx + PAD, ty)
-                                ty += line_h + 1
-                                if ty + line_h > by + bh - PAD:
-                                    break
-                                cur = word
-                            else:
-                                cur = test
-                        else:
-                            if cur and ty + line_h <= by + bh - PAD:
-                                dc.DrawText(cur, bx + PAD, ty)
-                                ty += line_h + 1
-                            continue
-                        break
+                self._draw_textbox_contents(dc, ann, bx, by, bw, bh, is_hover)
             # Resize handles for selected annotation
             if is_selected:
                 dc.SetBrush(wx.Brush(wx.Colour('#1a8cff')))
@@ -7191,6 +7209,34 @@ class BreadboardCanvas(wx.Panel):
                 w = int(abs(x2 - x1)); h = int(abs(y2 - y1))
                 dc.SetBrush(wx.Brush(wx.Colour(255, 251, 230, 120)))
                 dc.DrawRectangle(x, y, w, h)
+
+    def _draw_textbox_contents(self, dc, ann, bx, by, bw, bh, is_hover):
+        if not ann.text or bw <= 8 or bh <= 8:
+            return
+        weight = wx.FONTWEIGHT_BOLD if ann.bold else wx.FONTWEIGHT_NORMAL
+        style = wx.FONTSTYLE_ITALIC if ann.italic else wx.FONTSTYLE_NORMAL
+        dc.SetFont(wx.Font(ann.font_size, wx.FONTFAMILY_DEFAULT, style, weight))
+        dc.SetTextForeground(wx.Colour('#ff4444' if is_hover else ann.text_color))
+        dc.SetBackgroundMode(wx.TRANSPARENT)
+        ox, oy, width, height = textbox_layout(bx, by, bw, bh, ann.angle)
+        _, line_h = dc.GetTextExtent('Ag')
+        lines = []
+        for raw_line in ann.text.split('\n'):
+            current = ''
+            for word in raw_line.split(' '):
+                candidate = (current+' '+word).strip()
+                if current and dc.GetTextExtent(candidate)[0] > width:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = candidate
+            lines.append(current)
+        for i, line in enumerate(lines):
+            y = i*(line_h+1)
+            if y+line_h > height:
+                break
+            dx, dy = rotate_point(0, y, ann.angle)
+            dc.DrawRotatedText(line, int(ox+dx), int(oy+dy), ann.angle)
 
     def _draw_validation_icons(self, dc: wx.DC) -> None:
         """Draw ⚡ / ? icons at the centroid of each validation issue's holes."""
