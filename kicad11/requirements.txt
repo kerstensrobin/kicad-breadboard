@@ -1,0 +1,1 @@
+kicad-python-nightly==0.10.1.dev20261229175000407

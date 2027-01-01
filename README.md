@@ -144,6 +144,10 @@ The **Prototype board** column in Preferences sets:
 
 You can change the board size or strip direction with parts placed. Parts that still fit carry over. If a change would remove components, wires, track cuts or probe connections, you can review the counts and cancel. Applying a new grid clears undo history.
 
+**Flipping the board.** Use **Flip Board** on the toolbar, **Board → Flip Board**, or **F** to switch between the component side and the mirrored solder side. Both views share the same holes, solder connections and cuts. Column numbers run in reverse on the underside. Dashed outlines, reference designators and pin numbers identify the parts above the solder joints. Pin 1 is highlighted in brown.
+
+Jumper wires appear only on the component side. Bare wires and solder bridges appear only on the solder side. Choosing a wire style switches to its side automatically. Picking a component or starting a drawing returns to the component side. Image exports use the current side. Binding posts remain fixed outside the grid.
+
 **Placing parts.** Parts snap to the grid with their real pin spacing. DIP row spacing comes from the footprint (`_W7.62mm` / `_W15.24mm`). **R** and right-click rotate in 90° steps and skip rotations that would leave the board. On a horizontal stripboard, multi-pin parts start rotated so that their pins land on different strips.
 
 **Connections.** The wire-style drop-down next to the Wire tool offers:
@@ -151,7 +155,7 @@ You can change the board size or strip direction with parts placed. Parts that s
 | Style | Meaning | Rule |
 |---|---|---|
 | Jumper | Insulated wire on the component side | Any two holes |
-| Bare wire | Tinned wire on the solder side, drawn under the parts | Any two holes |
+| Bare wire | Tinned wire on the solder side | Any two holes |
 | Solder bridge | Blob joining neighbouring pads | Adjacent holes only (diagonals allowed) |
 
 **Cutting tracks.** The **Cut** tool (**X**) works on stripboard strips and perfboard bus strips:
@@ -169,6 +173,8 @@ You can change the board size or strip direction with parts placed. Parts that s
 The **Simulate** button opens a small simulation pane over the breadboard.
 
 ### DC operating point
+
+In **Select / Move** mode, drag a voltage label to reposition it. A line connects it to the measured pin. The session remembers manual positions by net name. Run the simulation again after reopening to display fresh values.
 
 For `.op` analysis, assign the breadboard binding posts to schematic nets first. `GND` must be assigned. The plugin creates GND-referenced DC sources for assigned supply terminals and runs ngspice.
 
@@ -230,7 +236,7 @@ The tray card for each transistor shows its current pinout (e.g. **C-B-E** or **
 | Button | Action |
 |---|---|
 | Open netlist | Load a `.net` file manually |
-| Save session | Save placements and wires to `.kicad_bbrd` |
+| Save session | Save placements, wires, binding post layout and label positions to `.kicad_bbrd` |
 | Update from schematic | Re-export netlist from `.kicad_sch` via `kicad-cli` and reload *(requires KiCad project; not available in standalone mode)* |
 | Schematic | Open the schematic in Eeschema |
 | Export image | Save the current board view as a PNG or SVG (format set in Preferences) |
@@ -362,7 +368,9 @@ The right-side drawing toolbar can add:
 | Rectangle | Click one corner, click the opposite corner |
 | Circle | Click centre, click radius |
 | Text | Click position, then enter text |
-| Text box | Drag a box, then enter wrapped text |
+| Text box | Click two opposite corners, then enter wrapped text |
+
+In Select mode, right-click text or a text box to rotate the text 90° counterclockwise, or select it and press **R**. Double-click to enter an exact angle (0–359°), change text and border colors, or enable a background. Set border width to 0 for no border. A plain label rotates with its background and border. A text box keeps its original bounds while the text rotates inside.
 
 Annotations are saved in `.kicad_bbrd` session files. In Select mode, click an annotation to select it, drag it to move it, drag handles to resize it, double-click to edit properties, and press Delete or Backspace to remove it.
 

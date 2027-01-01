@@ -103,6 +103,7 @@ from .model import (
     ARDUINO_UNO_FN_NAMES,
 )
 
+from .model.validator import schematic_pin_holes
 from .model.text_geometry import rotate_point
 from .model.annotation_geometry import textbox_layout
 
@@ -237,6 +238,15 @@ class DrawText:
     color: str = '#222222'; font_size: int = 11
     bold: bool = False; italic: bool = False
     angle: int = 0
+    fill: bool = False
+    fill_color: str = '#fffbe6'
+    border_color: str = '#333333'
+    width: int = 0
+
+    @property
+    def padding(self):
+        return 4 + self.width / 2 if self.fill or self.width else 0
+
 
 @dataclass
 class DrawCircle:
@@ -389,6 +399,7 @@ class CanvasLayout:
     def __init__(self, board_layout: str = 'full', binding_post_side: str = 'left',
                  show_branding: bool = False, rail_split: bool = True,
                  num_terminals: int = 3, proto: Optional[ProtoSpec] = None):
+        self.solder_side = False
         # Normalize legacy 'top'/'bottom' → 'top_right'/'bottom_right'
         if binding_post_side == 'top':    binding_post_side = 'top_right'
         if binding_post_side == 'bottom': binding_post_side = 'bottom_right'
@@ -733,14 +744,20 @@ class CanvasLayout:
                     bw = min(_max_brand, body_right - bx)
                 self.branding_rect = wx.Rect(bx, by, max(4, bw), max(4, bh))
 
+    def board_x(self, x):
+        """Reflect about the grid centre. The same transform maps clicks back."""
+        if self.solder_side:
+            return 2 * self.grid_left + (self.proto.cols - 1) * PITCH - x
+        return x
+
     def grid_xy(self, col: int, row: int) -> Tuple[int, int]:
-        return self.grid_left + (col - 1) * PITCH, self.grid_top + (row - 1) * PITCH
+        return self.board_x(self.grid_left + (col - 1) * PITCH), self.grid_top + (row - 1) * PITCH
 
     def _proto_nearest(self, px: float, py: float, include_extra: bool = True) -> Optional[Hole]:
         spec = self.proto
         best: Optional[Hole] = None
         best_d = PITCH
-        col = int(round((px - self.grid_left) / PITCH)) + 1
+        col = int(round((self.board_x(px) - self.grid_left) / PITCH)) + 1
         row = int(round((py - self.grid_top) / PITCH)) + 1
         col = max(1, min(spec.cols, col))
         row = max(1, min(spec.rows, row))
@@ -765,7 +782,7 @@ class CanvasLayout:
         spec = self.proto
         if spec is None:
             return None
-        fx = (px - self.grid_left) / PITCH + 1
+        fx = (self.board_x(px) - self.grid_left) / PITCH + 1
         fy = (py - self.grid_top) / PITCH + 1
         along, across = (fx, fy) if axis == 'h' else (fy, fx)
         n_along = spec.cols if axis == 'h' else spec.rows
@@ -791,7 +808,7 @@ class CanvasLayout:
         if cut.at_hole:
             return float(x), float(y)
         if axis == 'h':
-            return x + PITCH / 2.0, float(y)
+            return x + (-PITCH if self.solder_side else PITCH) / 2.0, float(y)
         return float(x), y + PITCH / 2.0
 
     # ------------------------------------------------------------------
@@ -1119,7 +1136,7 @@ class CanvasLayout:
             return self._sunny11_hole_xy(hole)
         if isinstance(hole, TieHole):
             s = hole.section
-            if s >= self.sections:
+            if s >= self.sections or not 1 <= hole.col <= self.columns:
                 return None
             return self.col_x(hole.col), self.section_row_y(hole.row, s)
         if isinstance(hole, RailHole):
@@ -1402,90 +1419,19 @@ class _ShapePropsDialog(wx.Dialog):
 
 
 class _TextPropsDialog(wx.Dialog):
-    """Properties dialog for text annotations."""
+    """Shared style controls for single-line labels and wrapped text boxes."""
 
-    def __init__(self, parent, *, text='', color='#222222',
-                 font_size=11, bold=False, italic=False, angle=0):
-        super().__init__(parent, title='Text annotation',
+    def __init__(self, parent, *, multiline=False, text='', color='#333333', width=0,
+                 fill=False, fill_color='#fffbe6',
+                 font_size=11, bold=False, italic=False, text_color='#222222', angle=0):
+        super().__init__(parent, title='Text box' if multiline else 'Text annotation',
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         gs = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
         gs.AddGrowableCol(1)
 
         gs.Add(wx.StaticText(self, label='Text:'), flag=wx.ALIGN_CENTER_VERTICAL)
-        self._text = wx.TextCtrl(self, value=text, size=(220, -1))
-        gs.Add(self._text, flag=wx.EXPAND)
-
-        gs.Add(wx.StaticText(self, label='Rotation (degrees):'), flag=wx.ALIGN_CENTER_VERTICAL)
-        self._angle = wx.SpinCtrl(self, value=str(int(angle) % 360), min=0, max=359,
-                                  size=_ANNOTATION_SPIN_SIZE)
-        gs.Add(self._angle, flag=wx.ALIGN_LEFT | wx.ALIGN_CENTER_VERTICAL)
-
-        gs.Add(wx.StaticText(self, label='Font size:'), flag=wx.ALIGN_CENTER_VERTICAL)
-        self._size = wx.SpinCtrl(self, value=str(font_size), min=6, max=72,
-                                 size=_ANNOTATION_SPIN_SIZE)
-        gs.Add(self._size, flag=wx.ALIGN_LEFT | wx.ALIGN_CENTER_VERTICAL)
-
-        gs.Add(wx.StaticText(self, label='Color:'), flag=wx.ALIGN_CENTER_VERTICAL)
-        self._color = wx.ColourPickerCtrl(self, colour=wx.Colour(color))
-        gs.Add(self._color)
-
-        gs.Add(wx.StaticText(self, label='Style:'), flag=wx.ALIGN_CENTER_VERTICAL)
-        style_row = wx.BoxSizer(wx.HORIZONTAL)
-        self._bold   = wx.CheckBox(self, label='Bold')
-        self._italic = wx.CheckBox(self, label='Italic')
-        self._bold.SetValue(bold)
-        self._italic.SetValue(italic)
-        style_row.Add(self._bold)
-        style_row.AddSpacer(10)
-        style_row.Add(self._italic)
-        gs.Add(style_row)
-
-        sizer = wx.BoxSizer(wx.VERTICAL)
-        sizer.Add(gs, 1, wx.EXPAND | wx.ALL, 10)
-        sizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), flag=wx.EXPAND | wx.ALL, border=8)
-        self.SetSizerAndFit(sizer)
-        self.CentreOnParent()
-        self._text.SetFocus()
-
-    @property
-    def angle(self) -> int:
-        return self._angle.GetValue()
-
-    @property
-    def text(self) -> str:
-        return self._text.GetValue().strip()
-
-    @property
-    def font_size(self) -> int:
-        return self._size.GetValue()
-
-    @property
-    def color(self) -> str:
-        return self._color.GetColour().GetAsString(wx.C2S_HTML_SYNTAX)
-
-    @property
-    def bold(self) -> bool:
-        return self._bold.GetValue()
-
-    @property
-    def italic(self) -> bool:
-        return self._italic.GetValue()
-
-
-class _TextBoxPropsDialog(wx.Dialog):
-    """Properties dialog for textbox annotations."""
-
-    def __init__(self, parent, *, text='', color='#333333', width=1,
-                 fill=True, fill_color='#fffbe6',
-                 font_size=10, bold=False, italic=False, text_color='#222222', angle=0):
-        super().__init__(parent, title='Text box',
-                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
-        gs = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
-        gs.AddGrowableCol(1)
-
-        gs.Add(wx.StaticText(self, label='Text:'), flag=wx.ALIGN_CENTER_VERTICAL)
-        self._text = wx.TextCtrl(self, value=text, size=(220, 60),
-                                 style=wx.TE_MULTILINE)
+        self._text = wx.TextCtrl(self, value=text, size=(240, 60 if multiline else -1),
+                                 style=wx.TE_MULTILINE if multiline else 0)
         gs.Add(self._text, flag=wx.EXPAND)
 
         gs.Add(wx.StaticText(self, label='Rotation (degrees):'), flag=wx.ALIGN_CENTER_VERTICAL)
@@ -1518,18 +1464,20 @@ class _TextBoxPropsDialog(wx.Dialog):
         gs.Add(wx.StaticLine(self, style=wx.LI_HORIZONTAL), 0,
                wx.EXPAND | wx.TOP | wx.BOTTOM, 4)
 
-        gs.Add(wx.StaticText(self, label='Border:'), flag=wx.ALIGN_CENTER_VERTICAL)
+        gs.Add(wx.StaticText(self, label='Border width:'), flag=wx.ALIGN_CENTER_VERTICAL)
         border_row = wx.BoxSizer(wx.HORIZONTAL)
         self._width = wx.SpinCtrl(self, value=str(width), min=0, max=10,
                                   size=_ANNOTATION_SPIN_SIZE)
-        border_row.Add(wx.StaticText(self, label='w='), 0, wx.ALIGN_CENTER_VERTICAL)
-        border_row.Add(self._width, 0)
+        border_row.Add(self._width)
         border_row.AddSpacer(8)
-        self._color = wx.ColourPickerCtrl(self, colour=wx.Colour(color))
-        border_row.Add(self._color, 0)
+        border_row.Add(wx.StaticText(self, label='0 = no border'), 0, wx.ALIGN_CENTER_VERTICAL)
         gs.Add(border_row)
+        gs.Add(wx.StaticText(self, label='Border color:'), flag=wx.ALIGN_CENTER_VERTICAL)
+        self._color = wx.ColourPickerCtrl(self, colour=wx.Colour(color))
+        gs.Add(self._color)
+        self._color.Bind(wx.EVT_COLOURPICKER_CHANGED, self._on_border_color)
 
-        self._fill_cb = wx.CheckBox(self, label='Fill')
+        self._fill_cb = wx.CheckBox(self, label='Background')
         self._fill_cb.SetValue(fill)
         gs.Add(self._fill_cb, flag=wx.ALIGN_CENTER_VERTICAL)
         self._fill_color = wx.ColourPickerCtrl(self, colour=wx.Colour(fill_color))
@@ -1544,6 +1492,23 @@ class _TextBoxPropsDialog(wx.Dialog):
         self.SetSizerAndFit(sizer)
         self.CentreOnParent()
         self._text.SetFocus()
+
+    def _on_border_color(self, evt):
+        if self._width.GetValue() == 0:
+            self._width.SetValue(1)
+        evt.Skip()
+
+    def text_style(self):
+        return dict(text_color=self.text_color, font_size=self.font_size, bold=self.bold,
+                    italic=self.italic, angle=self.angle, fill=self.fill,
+                    fill_color=self.fill_color, color=self.color, width=self.line_width)
+
+    def label_style(self):
+        # Plain labels historically store the foreground in "color".
+        style = self.text_style()
+        style['border_color'] = style['color']
+        style['color'] = style.pop('text_color')
+        return style
 
     @property
     def angle(self) -> int:
@@ -1638,7 +1603,7 @@ class BreadboardCanvas(wx.Panel):
         self._draw_preview: Optional[Tuple[float, float]] = None  # live mouse pos
         self._hover_ann_idx: Optional[int] = None    # annotation under cursor in DELETE mode
         self._shape_defaults   = {'color': '#333333', 'width': 2, 'fill': False, 'fill_color': '#dddddd'}
-        self._text_defaults    = {'color': '#222222', 'font_size': 11, 'bold': False, 'italic': False}
+        self._text_defaults = {}
         self._textbox_defaults = {'color': '#333333', 'width': 1, 'fill': True, 'fill_color': '#fffbe6',
                                   'font_size': 10, 'bold': False, 'italic': False, 'text_color': '#222222'}
         self._drag_ann_idx: Optional[int] = None     # annotation being dragged in SELECT mode
@@ -1647,8 +1612,8 @@ class BreadboardCanvas(wx.Panel):
         self._drag_ann_pre_snap: Optional[dict] = None
         self._selected_ann_idx: Optional[int] = None # annotation showing resize handles
         self._resize_handle_idx: Optional[int] = None # handle being dragged (None = body drag)
-        # (x, y, IssueKind) for each validation issue with locatable holes
-        self._validation_icons: List[Tuple[int, int, IssueKind]] = []
+        # Anchor badges to holes so flipping the board also moves the badges.
+        self._validation_icons: List[Tuple[Tuple[Hole, ...], IssueKind]] = []
 
         self.show_net_labels: bool = True    # toggled via preferences
         self.show_ratsnest: bool = False     # toggled via toolbar / preferences
@@ -1691,6 +1656,9 @@ class BreadboardCanvas(wx.Panel):
 
         # Simulation overlay
         self._sim_result = None   # SimResult or None
+        self.voltage_offsets = {}  # net -> manual offset from its measured hole
+        self._voltage_rects = {}   # net -> (label rect, hole position)
+        self._dragging_voltage = None
 
         # Undo / redo
         self._undo_stack: list = []
@@ -1745,6 +1713,10 @@ class BreadboardCanvas(wx.Panel):
     def reload_board(self, board: Breadboard) -> None:
         """Replace the active board and resync all derived state (module pins, etc.)."""
         self.board = board
+        self.voltage_offsets.clear()
+        self._dragging_probe_label = None
+        self.clear_all_scope_probes()
+        self.clear_simulation()
         self._populate_module_pins()
         self.Refresh()
 
@@ -1764,7 +1736,9 @@ class BreadboardCanvas(wx.Panel):
         if isinstance(a, DrawText):
             return {'kind': 'text', 'x': a.x, 'y': a.y, 'text': a.text,
                     'color': a.color, 'font_size': a.font_size,
-                    'bold': a.bold, 'italic': a.italic, 'angle': a.angle}
+                    'bold': a.bold, 'italic': a.italic, 'angle': a.angle,
+                    'fill': a.fill, 'fill_color': a.fill_color,
+                    'border_color': a.border_color, 'width': a.width}
         if isinstance(a, DrawCircle):
             return {'kind': 'circle', 'cx': a.cx, 'cy': a.cy, 'r': a.r,
                     'color': a.color, 'width': a.width,
@@ -1791,7 +1765,9 @@ class BreadboardCanvas(wx.Panel):
             return DrawText(d['x'], d['y'], d['text'],
                             d.get('color', '#222222'), d.get('font_size', 11),
                             d.get('bold', False), d.get('italic', False),
-                            int(d.get('angle', 0)) % 360)
+                            int(d.get('angle', 0)) % 360,
+                            fill=d.get('fill', False), fill_color=d.get('fill_color', '#fffbe6'),
+                            border_color=d.get('border_color', '#333333'), width=d.get('width', 0))
         if k == 'circle':
             return DrawCircle(d['cx'], d['cy'], d['r'],
                               d.get('color', '#333333'), d.get('width', 2),
@@ -1839,6 +1815,7 @@ class BreadboardCanvas(wx.Panel):
             'module_positions': {ref: list(pos)
                                   for ref, pos in b.module_positions.items()},
             'annotations': [self._ann_to_json(a) for a in self._annotations],
+            'voltage_offsets': self.voltage_offsets.copy(),
         }
 
     def _restore_snapshot(self, snap: dict) -> None:
@@ -1881,6 +1858,7 @@ class BreadboardCanvas(wx.Panel):
                 b.set_probe_label_offset(name, int(off[0]), int(off[1]))
         for ref, pos in snap.get('module_positions', {}).items():
             b.set_module_position(ref, int(pos[0]), int(pos[1]))
+        self.voltage_offsets = snap.get('voltage_offsets', {}).copy()
         self._annotations = [a for d in snap.get('annotations', [])
                               if (a := self._ann_from_json(d)) is not None]
 
@@ -1940,6 +1918,7 @@ class BreadboardCanvas(wx.Panel):
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
+        self._dragging_voltage = None
         self._cut_hover = None
         self._wire_start = None
         self._ghost = None
@@ -2297,32 +2276,22 @@ class BreadboardCanvas(wx.Panel):
         """Highlight all board holes belonging to the named schematic net."""
         if not self.netlist:
             return
-        seed_holes: Set[Hole] = set()
-        for net in self.netlist.nets:
-            if net.name == net_name:
-                for pn in net.pins:
-                    h = self.board.hole_for_pin(pn.ref, pn.pin)
-                    if h is not None:
-                        seed_holes.add(h)
-        if seed_holes:
-            uf = self.board.build_connectivity()
-            connected: Set[Hole] = set()
-            for h in seed_holes:
-                root = uf.find(h)
-                connected.update(x for x in uf._parent if uf.find(x) == root)
-            self._net_hl_holes = connected
-        else:
-            self._net_hl_holes = set()
+        uf = self.board.build_connectivity()
+        pins = schematic_pin_holes(self.board, self.netlist, uf)
+        net = self.netlist.net_by_name(net_name)
+        roots = {uf.find(pins[p.ref, p.pin]) for p in net.pins
+                 if (p.ref, p.pin) in pins} if net else set()
+        self._net_hl_holes = {h for h in uf._parent if uf.find(h) in roots}
         self._net_hl_name = net_name
 
-    def _hl_net_name_from_holes(self) -> str:
+    def _hl_net_name_from_holes(self, uf) -> str:
         """Return the schematic net name for the currently highlighted holes."""
         if not self.netlist or not self._net_hl_holes:
             return ''
+        pins = schematic_pin_holes(self.board, self.netlist, uf)
         for net in self.netlist.nets:
             for pn in net.pins:
-                h = self.board.hole_for_pin(pn.ref, pn.pin)
-                if h in self._net_hl_holes:
+                if pins.get((pn.ref, pn.pin)) in self._net_hl_holes:
                     return net.name
         return ''
 
@@ -2333,8 +2302,7 @@ class BreadboardCanvas(wx.Panel):
     def clear_highlights(self) -> None:
         self._highlighted_holes = {}
         self._validation_icons.clear()
-        self._sim_result = None
-        self.Refresh()
+        self.clear_simulation()
 
     def _notify_board_changed(self) -> None:
         """Tell the owning window connectivity may have changed, so it can re-validate
@@ -2350,39 +2318,25 @@ class BreadboardCanvas(wx.Panel):
             if not issue.holes:
                 continue
             hole_set = set(issue.holes)
-            icon_xy = None
-            # Prefer a placed-component pin hole so the icon sits on the board
-            for placed in self.board.placements.values():
-                for hole in placed.pin_holes.values():
-                    if hole in hole_set:
-                        xy = self.layout.hole_xy(hole)
-                        if xy:
-                            icon_xy = xy
-                            break
-                if icon_xy:
-                    break
-            if icon_xy is None:
-                # Fallback: centroid of all renderable holes
-                xys = [self.layout.hole_xy(h) for h in issue.holes
-                       if self.layout.hole_xy(h) is not None]
-                if xys:
-                    icon_xy = (sum(x for x, y in xys) // len(xys),
-                               sum(y for x, y in xys) // len(xys))
-            if icon_xy:
-                # Offset upward so the badge doesn't cover the hole dot
-                self._validation_icons.append((icon_xy[0], icon_xy[1] - 14, issue.kind))
+            # Prefer a component pin, otherwise use the issue's centroid.
+            pin = next((h for part in self.board.placements.values()
+                        for h in part.pin_holes.values()
+                        if h in hole_set and self.layout.hole_xy(h) is not None), None)
+            anchors = (pin,) if pin is not None else tuple(issue.holes)
+            self._validation_icons.append((anchors, issue.kind))
             for hole in issue.holes:
                 hole_kind.setdefault(hole, issue.kind)
         self._highlighted_holes = hole_kind
         self.Refresh()
 
     def set_simulation_result(self, result) -> None:
+        self._voltage_rects.clear()
+        self._dragging_voltage = None
         self._sim_result = result
         self.Refresh()
 
     def clear_simulation(self) -> None:
-        self._sim_result = None
-        self.Refresh()
+        self.set_simulation_result(None)
 
     def _led_forward_voltage(self, ref: str) -> Optional[float]:
         """Return simulated V_anode - V_cathode for a placed LED, or None."""
@@ -2623,7 +2577,7 @@ class BreadboardCanvas(wx.Panel):
                     uf = self.board.build_connectivity()
                     root = uf.find(hole)
                     self._net_hl_holes = {h for h in uf._parent if uf.find(h) == root}
-                    self._net_hl_name  = self._hl_net_name_from_holes()
+                    self._net_hl_name  = self._hl_net_name_from_holes(uf)
             else:
                 self._net_hl_holes = set()
                 self._net_hl_name  = ''
@@ -2645,7 +2599,7 @@ class BreadboardCanvas(wx.Panel):
                     uf = self.board.build_connectivity()
                     root = uf.find(hole)
                     self._net_hl_holes = {h for h in uf._parent if uf.find(h) == root}
-                    self._net_hl_name  = self._hl_net_name_from_holes()
+                    self._net_hl_name  = self._hl_net_name_from_holes(uf)
                     if self._net_hl_name and self._net_probe_cb:
                         self._net_probe_cb(self._net_hl_name, hole)
             self.Refresh()
@@ -2658,23 +2612,14 @@ class BreadboardCanvas(wx.Panel):
             else:
                 x1, y1 = self._draw_start
                 if abs(px - x1) > 4 or abs(py - y1) > 4:
-                    dlg = _TextBoxPropsDialog(self.GetTopLevelParent(),
-                                              **self._textbox_defaults)
+                    dlg = _TextPropsDialog(self.GetTopLevelParent(), multiline=True,
+                                           **self._textbox_defaults)
                     if dlg.ShowModal() == wx.ID_OK:
-                        self._textbox_defaults.update({
-                            'color': dlg.color, 'width': dlg.line_width,
-                            'fill': dlg.fill, 'fill_color': dlg.fill_color,
-                            'font_size': dlg.font_size, 'bold': dlg.bold,
-                            'italic': dlg.italic, 'text_color': dlg.text_color, 'angle': dlg.angle,
-                        })
+                        self._textbox_defaults = dlg.text_style()
                         if dlg.text:
                             self.push_undo()
                             self._annotations.append(DrawTextBox(
-                                x1, y1, px, py, text=dlg.text,
-                                color=dlg.color, width=dlg.line_width,
-                                fill=dlg.fill, fill_color=dlg.fill_color,
-                                font_size=dlg.font_size, bold=dlg.bold,
-                                italic=dlg.italic, text_color=dlg.text_color, angle=dlg.angle))
+                                x1, y1, px, py, text=dlg.text, **self._textbox_defaults))
                     dlg.Destroy()
                 self._draw_start = None
                 self._draw_preview = None
@@ -2739,19 +2684,11 @@ class BreadboardCanvas(wx.Panel):
             return
 
         if self.mode == MODE_DRAW_TEXT:
-            dlg = _TextPropsDialog(self.GetTopLevelParent(),
-                                   color=self._text_defaults['color'],
-                                   font_size=self._text_defaults['font_size'],
-                                   bold=self._text_defaults['bold'],
-                                   italic=self._text_defaults['italic'],
-                                   angle=self._text_defaults.get('angle', 0))
-            if dlg.ShowModal() == wx.ID_OK and dlg.text:
-                self._text_defaults.update({'color': dlg.color, 'font_size': dlg.font_size,
-                                            'bold': dlg.bold, 'italic': dlg.italic, 'angle': dlg.angle})
+            dlg = _TextPropsDialog(self.GetTopLevelParent(), **self._text_defaults)
+            if dlg.ShowModal() == wx.ID_OK and dlg.text.strip():
+                self._text_defaults = dlg.text_style()
                 self.push_undo()
-                self._annotations.append(DrawText(px, py, dlg.text,
-                    color=dlg.color, font_size=dlg.font_size,
-                    bold=dlg.bold, italic=dlg.italic, angle=dlg.angle))
+                self._annotations.append(DrawText(px, py, dlg.text.strip(), **dlg.label_style()))
                 self._selected_ann_idx = len(self._annotations) - 1
                 self.set_mode(MODE_SELECT)
             dlg.Destroy()
@@ -2759,6 +2696,11 @@ class BreadboardCanvas(wx.Panel):
             return
 
         if self.mode == MODE_SELECT:
+            if self.show_voltage_labels:
+                for name, (rect, (cx, cy)) in reversed(self._voltage_rects.items()):
+                    if rect.Contains(round(px), round(py)):
+                        self._dragging_voltage = (name, rect.x - cx - px, rect.y - cy - py)
+                        return
             label_name = self._probe_label_at(px, py)
             if label_name:
                 self._dragging_probe_label = label_name
@@ -2927,35 +2869,24 @@ class BreadboardCanvas(wx.Panel):
                 ann.fill_color = dlg.fill_color
             dlg.Destroy()
         elif isinstance(ann, DrawText):
-            dlg = _TextPropsDialog(self.GetTopLevelParent(), text=ann.text, color=ann.color,
+            dlg = _TextPropsDialog(self.GetTopLevelParent(), text=ann.text, text_color=ann.color,
+                                   color=ann.border_color, width=ann.width,
+                                   fill=ann.fill, fill_color=ann.fill_color,
                                    font_size=ann.font_size, bold=ann.bold, italic=ann.italic, angle=ann.angle)
-            if dlg.ShowModal() == wx.ID_OK and dlg.text:
+            if dlg.ShowModal() == wx.ID_OK and dlg.text.strip():
                 self.push_undo()
-                ann.text = dlg.text
-                ann.color = dlg.color
-                ann.font_size = dlg.font_size
-                ann.bold = dlg.bold
-                ann.italic = dlg.italic
-                ann.angle = dlg.angle
+                self._annotations[idx] = DrawText(ann.x, ann.y, dlg.text.strip(), **dlg.label_style())
             dlg.Destroy()
         elif isinstance(ann, DrawTextBox):
-            dlg = _TextBoxPropsDialog(self.GetTopLevelParent(),
+            dlg = _TextPropsDialog(self.GetTopLevelParent(), multiline=True,
                                       text=ann.text, color=ann.color, width=ann.width,
                                       fill=ann.fill, fill_color=ann.fill_color,
                                       font_size=ann.font_size, bold=ann.bold,
                                       italic=ann.italic, text_color=ann.text_color, angle=ann.angle)
             if dlg.ShowModal() == wx.ID_OK:
                 self.push_undo()
-                ann.text = dlg.text
-                ann.color = dlg.color
-                ann.width = dlg.line_width
-                ann.fill = dlg.fill
-                ann.fill_color = dlg.fill_color
-                ann.font_size = dlg.font_size
-                ann.bold = dlg.bold
-                ann.italic = dlg.italic
-                ann.angle = dlg.angle
-                ann.text_color = dlg.text_color
+                self._annotations[idx] = DrawTextBox(
+                    ann.x1, ann.y1, ann.x2, ann.y2, text=dlg.text, **dlg.text_style())
             dlg.Destroy()
         self.Refresh()
 
@@ -3088,7 +3019,16 @@ class BreadboardCanvas(wx.Panel):
             if new_holes is not None and self._pin_holes_valid(new_holes):
                 p.pin_holes = new_holes
 
+    def _move_voltage_label(self, px, py):
+        name, dx, dy = self._dragging_voltage
+        self.voltage_offsets[name] = (round(px + dx), round(py + dy))
+        self.Refresh()
+
     def _on_left_up(self, evt: wx.MouseEvent) -> None:
+        if self._dragging_voltage:
+            self._move_voltage_label(*self._board_pos(*evt.GetPosition()))
+            self._dragging_voltage = None
+            return
         if self.mode == MODE_PROBE and self._probe_drag and self._placing_probe:
             if self.HasCapture():
                 self.ReleaseMouse()
@@ -3262,6 +3202,13 @@ class BreadboardCanvas(wx.Panel):
             return
         px, py = self._board_pos(*evt.GetPosition())
 
+        if self._dragging_voltage:
+            if evt.LeftIsDown():
+                self._move_voltage_label(px, py)
+            else:
+                self._dragging_voltage = None
+            return
+
         if self._dragging_probe_label:
             if not evt.LeftIsDown():
                 # Button released without firing LEFT_UP (e.g. focus change)
@@ -3342,7 +3289,7 @@ class BreadboardCanvas(wx.Panel):
             if dx * dx + dy * dy > 16:
                 self._wire_bend_drag = True
         if self._wire_bend_drag and self._selected_wire is not None:
-            self._selected_wire.mid_point = (int(px), int(py))
+            self._selected_wire.mid_point = (int(self.layout.board_x(px)), int(py))
             self.Refresh()
             return
 
@@ -3368,7 +3315,7 @@ class BreadboardCanvas(wx.Panel):
                 uf = self.board.build_connectivity()
                 root = uf.find(hole)
                 self._net_hl_holes = {h for h in uf._parent if uf.find(h) == root}
-                self._net_hl_name  = self._hl_net_name_from_holes()
+                self._net_hl_name  = self._hl_net_name_from_holes(uf)
             else:
                 self._net_hl_holes = set()
                 self._net_hl_name  = ''
@@ -3463,12 +3410,13 @@ class BreadboardCanvas(wx.Panel):
             # anchor hole itself, at any rotation). If a step lands a pin
             # outside its row bank, skip it and keep cycling — never gets
             # stuck on a rotation that isn't valid at the current spot.
-            for _ in range(4):
-                new_flipped = (placed.flipped + 1) % 4
+            for step in range(1, 4):
+                new_flipped = (placed.flipped + step) % 4
                 try:
                     new_holes = comp_def.place(pin1, flipped=new_flipped)
                 except (AssertionError, IndexError, KeyError):
-                    placed.flipped = new_flipped
+                    continue
+                if not self._pin_holes_valid(new_holes):
                     continue
                 placed.pin_holes = new_holes
                 placed.flipped = new_flipped
@@ -3557,10 +3505,18 @@ class BreadboardCanvas(wx.Panel):
     # Hit testing helpers
     # ------------------------------------------------------------------
 
-    def _comp_at(self, px: int, py: int) -> Optional[str]:
+    def _comp_at(self, px: float, py: float) -> Optional[str]:
         """Return ref of the component whose body contains pixel (px, py)."""
+        if self.layout.solder_side:
+            return None
         for ref, p in self.board.placements.items():
             comp_def = ALL_DEFS.get(p.type_id)
+            if comp_def and comp_def.is_to220:
+                rect = self._to220_rect(self._to220_points(p.pin_holes, p.flipped))
+                # Board coordinates can be fractional after zoom and pan.
+                if rect and rect.Contains(math.floor(px), math.floor(py)):
+                    return ref
+                continue
             holes_xy = [self.layout.hole_xy(h) for h in p.pin_holes.values()]
             holes_xy = [xy for xy in holes_xy if xy is not None]
             if not holes_xy:
@@ -3589,6 +3545,8 @@ class BreadboardCanvas(wx.Panel):
 
         Only considers 2-pin and 3-pin non-DIP, non-module components.
         """
+        if self.layout.solder_side:
+            return None
         _HIT_R = HOLE_R + 8   # ~11 px
         best_d = _HIT_R
         best: Optional[Tuple[str, int]] = None
@@ -3613,13 +3571,13 @@ class BreadboardCanvas(wx.Panel):
         TOLERANCE = 6
         best_wire = None
         best_d = float('inf')
-        for w in self.board.wires:
+        for w in self._visible_wires():
             xy1 = self.layout.hole_xy(w.h1)
             xy2 = self.layout.hole_xy(w.h2)
             if xy1 is None or xy2 is None:
                 continue
             if w.mid_point:
-                mid = w.mid_point
+                mid = (self.layout.board_x(w.mid_point[0]), w.mid_point[1])
                 d = min(_point_to_segment_dist(px, py, xy1[0], xy1[1], mid[0], mid[1]),
                         _point_to_segment_dist(px, py, mid[0], mid[1], xy2[0], xy2[1]))
             else:
@@ -3634,7 +3592,7 @@ class BreadboardCanvas(wx.Panel):
         HIT_R = HOLE_R + 8
         best_d = HIT_R
         best = None
-        for w in self.board.wires:
+        for w in self._visible_wires():
             for attr in ('h1', 'h2'):
                 xy = self.layout.hole_xy(getattr(w, attr))
                 if xy is None:
@@ -3665,6 +3623,8 @@ class BreadboardCanvas(wx.Panel):
 
     def _ann_at(self, px: float, py: float, tol: float = 8.0) -> Optional[int]:
         """Return the index of the annotation closest to (px, py), or None."""
+        if self.layout.solder_side:
+            return None
         for i, ann in enumerate(self._annotations):
             if isinstance(ann, DrawLine):
                 if _point_to_segment_dist(px, py, ann.x1, ann.y1, ann.x2, ann.y2) < tol:
@@ -3691,7 +3651,8 @@ class BreadboardCanvas(wx.Panel):
                                    wx.FONTWEIGHT_BOLD if ann.bold else wx.FONTWEIGHT_NORMAL))
                 tw, th = dc.GetTextExtent(ann.text)
                 lx, ly = rotate_point(px-ann.x, py-ann.y, -ann.angle)
-                if -tol <= lx <= tw+tol and -tol <= ly <= th+tol:
+                margin = tol + ann.padding + ann.width / 2
+                if -margin <= lx <= tw+margin and -margin <= ly <= th+margin:
                     return i
             elif isinstance(ann, DrawTextBox):
                 x1, y1 = min(ann.x1, ann.x2), min(ann.y1, ann.y2)
@@ -3761,6 +3722,28 @@ class BreadboardCanvas(wx.Panel):
 
     def _on_paint(self, _evt) -> None:
         dc = wx.AutoBufferedPaintDC(self)
+        self._paint_view(dc)
+        if self.layout.proto is not None:
+            self._draw_board_side(dc)
+
+    def _draw_board_side(self, dc: wx.DC) -> None:
+        """Keep the side label upright in the viewer, outside the exported artwork."""
+        back = self.layout.solder_side
+        label = 'Solder side (mirrored)' if back else 'Component side'
+        dc.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        tw, th = dc.GetTextExtent(label)
+        margin, pad = self.FromDIP(10), self.FromDIP(5)
+        width, height = tw + 4 * pad, th + 2 * pad
+        cw, ch = dc.GetSize()
+        x, y = max(0, cw - width - margin), max(0, ch - height - margin)
+        dc.SetBrush(wx.Brush('#754019' if back else '#15505b'))
+        dc.SetPen(wx.Pen('#f0b77d' if back else '#80c6c8', 1))
+        dc.DrawRoundedRectangle(x, y, width, height, pad)
+        dc.SetBackgroundMode(wx.TRANSPARENT)
+        dc.SetTextForeground('#ffffff')
+        dc.DrawText(label, x + 2 * pad, y + pad)
+
+    def _paint_view(self, dc: wx.DC) -> None:
         dc.SetBackground(wx.Brush(wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE)))
         dc.Clear()
         if not self._pan_initialized:
@@ -3881,12 +3864,14 @@ class BreadboardCanvas(wx.Panel):
             if lay.board_layout in ('triple', 'double_rails'):
                 self._draw_vert_rails(dc)
 
-        # Solder-side wiring (bare tinned wire, solder bridges) sits under the parts
-        self._draw_wires(dc, solder_side=True)
-        self._draw_components(dc)
-        if self._pin_drag_ref is not None:
-            self._draw_pin_drag_preview(dc)
-        self._draw_wires(dc)
+        if lay.solder_side:
+            self._draw_solder_side_wires(dc, self._visible_wires())
+            self._draw_solder_footprints(dc)
+        else:
+            self._draw_components(dc)
+            if self._pin_drag_ref is not None:
+                self._draw_pin_drag_preview(dc)
+            self._draw_jumpers(dc)
         if lay.proto is not None:
             self._draw_cut_overlay(dc)
         if self._wire_end_drag_wire is not None:
@@ -3907,7 +3892,8 @@ class BreadboardCanvas(wx.Panel):
                 self._draw_wire_ratsnest(dc)
             self._draw_wire_start_indicator(dc)
 
-        self._draw_annotations(dc)
+        if not lay.solder_side:
+            self._draw_annotations(dc)
         if lay.board_layout != 'sunny-11' and lay.proto is None:
             self._draw_column_labels(dc)
         self._draw_validation_icons(dc)
@@ -4525,7 +4511,7 @@ class BreadboardCanvas(wx.Panel):
     def _wire_points(self, wire, xy1, xy2):
         """Return list of (x, y) points for drawing: 2 if straight, 3 if bent."""
         if wire.mid_point and getattr(wire, 'style', 'jumper') != 'bridge':
-            return [xy1, wire.mid_point, xy2]
+            return [xy1, (self.layout.board_x(wire.mid_point[0]), wire.mid_point[1]), xy2]
         return [xy1, xy2]
 
     def _draw_wire_polyline(self, dc: wx.DC, pts, pen: wx.Pen) -> None:
@@ -4580,16 +4566,13 @@ class BreadboardCanvas(wx.Panel):
             pts.append(wx.Point(C[0], C[1]))
             dc.DrawLines(pts)
 
-    def _draw_wires(self, dc: wx.DC, solder_side: bool = False) -> None:
-        """solder_side=False draws insulated jumper wires (component side, on
-        top of the parts); solder_side=True draws bare wire and solder bridges
-        (under the parts)."""
+    def _visible_wires(self):
+        """Use the same side filter for painting, selection and endpoint edits."""
+        return [w for w in self.board.wires if (w.style != 'jumper') == self.layout.solder_side]
+
+    def _draw_jumpers(self, dc: wx.DC) -> None:
         lay = self.layout
-        wires = [w for w in self.board.wires
-                 if (getattr(w, 'style', 'jumper') != 'jumper') == solder_side]
-        if solder_side:
-            self._draw_solder_side_wires(dc, wires)
-            return
+        wires = self._visible_wires()
         # Net-highlight halo: draw a fat cyan line behind each wire on the highlighted net
         if self._net_hl_holes:
             dc.SetPen(wx.Pen(wx.Colour('#00ccff'), 9))
@@ -4628,7 +4611,7 @@ class BreadboardCanvas(wx.Panel):
             dc.DrawCircle(xy2[0], xy2[1], 4)
             # Bend handle: show on selected wire
             if selected:
-                hx, hy = wire.mid_point if wire.mid_point else (
+                hx, hy = pts[1] if len(pts) == 3 else (
                     (xy1[0] + xy2[0]) // 2, (xy1[1] + xy2[1]) // 2)
                 dc.SetBrush(wx.Brush(wx.Colour('#ffffff')))
                 dc.SetPen(wx.Pen(wx.Colour(wire.color), 2))
@@ -4692,7 +4675,7 @@ class BreadboardCanvas(wx.Panel):
                 for x, y in (xy1, xy2):
                     dc.DrawCircle(int(x), int(y), 4)
             if selected and not bridge:
-                hx, hy = wire.mid_point if wire.mid_point else (
+                hx, hy = pts[1] if len(pts) == 3 else (
                     (xy1[0] + xy2[0]) // 2, (xy1[1] + xy2[1]) // 2)
                 dc.SetBrush(wx.Brush(wx.Colour('#ffffff')))
                 dc.SetPen(wx.Pen(wx.Colour('#6f747a'), 2))
@@ -4711,7 +4694,17 @@ class BreadboardCanvas(wx.Panel):
         board_c = wx.Colour(board_hex)
         if not board_c.IsOk():
             board_c = wx.Colour(PROTO_BOARD_COLORS.get(layout, '#2f6b3f'))
-        return board_c, wx.Colour(pad_hex), wx.Colour(edge_hex)
+        def copper(colour):
+            metal = wx.Colour(colour)
+            if self.layout.solder_side:
+                return metal
+            # Keep only a faint trace of the underside metal. The drill holes
+            # retain their full contrast for component placement.
+            weight = 0.10 if layout == 'perfboard' else 0.18
+            return wx.Colour(*(round(base + weight * (finish - base))
+                               for base, finish in zip(board_c.Get()[:3], metal.Get()[:3])))
+
+        return board_c, copper(pad_hex), copper(edge_hex)
 
     @staticmethod
     def _shade(c: wx.Colour, delta: int) -> wx.Colour:
@@ -4746,7 +4739,7 @@ class BreadboardCanvas(wx.Panel):
         the board, its spec, the layout or the pad shape change."""
         lay = self.layout
         b = self.board
-        key = (id(b), b.layout, b.proto, lay.grid_left, lay.grid_top, self.proto_pad_shape)
+        key = (id(b), b.layout, b.proto, lay.solder_side, lay.grid_left, lay.grid_top, self.proto_pad_shape)
         cached = getattr(self, '_proto_geo_cache', None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -4758,6 +4751,7 @@ class BreadboardCanvas(wx.Panel):
             x0, y0 = lay.grid_xy(first.col, first.row)
             x1, y1 = lay.grid_xy(last.col, last.row)
             if y0 == y1:
+                x0, x1 = sorted((x0, x1))
                 strips.append((x0 - half, y0 - sw // 2, x1 - x0 + 2 * half, sw))
             else:
                 strips.append((x0 - sw // 2, y0 - half, sw, y1 - y0 + 2 * half))
@@ -4782,7 +4776,7 @@ class BreadboardCanvas(wx.Panel):
     def _proto_static_key(self) -> tuple:
         lay = self.layout
         b = self.board
-        return (id(lay), lay.grid_left, lay.grid_top, lay.total_width(), lay.total_height,
+        return (id(lay), lay.solder_side, lay.grid_left, lay.grid_top, lay.total_width(), lay.total_height,
                 lay.num_terminals, b.layout, b.proto, self.proto_pad_shape, self.proto_board_color,
                 self.proto_finish, self.proto_labels, self.proto_mount_holes,
                 self.show_baseboard, self.baseboard_color, self.show_branding,
@@ -4880,6 +4874,7 @@ class BreadboardCanvas(wx.Panel):
             dc.SetFont(wx.Font(6, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
             gx0, gy0 = lay.grid_xy(1, 1)
             gx1, gy1 = lay.grid_xy(spec.cols, spec.rows)
+            gx0, gx1 = sorted((gx0, gx1))
             for col in range(1, spec.cols + 1):
                 x, _ = lay.grid_xy(col, 1)
                 label = str(col)
@@ -4970,6 +4965,8 @@ class BreadboardCanvas(wx.Panel):
                 dc.DrawEllipse(x - dr, y - dr, 2 * dr + 1, 2 * dr + 1)
 
         # --- Solder joints on occupied holes ---
+        if not lay.solder_side:
+            return
         occupied = {h for h in b.occupied_holes() if isinstance(h, GridHole)}
         for w in b.wires:
             if w.style == 'jumper':
@@ -5012,6 +5009,51 @@ class BreadboardCanvas(wx.Panel):
             outline(self._cut_hover, '#ffffff' if exists else '#ff2020', 3)
             outline(self._cut_hover, '#ff2020' if exists else '#ffd000', 1)
 
+    def _draw_solder_footprints(self, dc: wx.DC) -> None:
+        """Show the component-side footprints without hiding the solder joints."""
+        dc.SetFont(wx.Font(6, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        dc.SetBackgroundMode(wx.TRANSPARENT)
+        for ref, part in self.board.placements.items():
+            pins = {num: self.layout.hole_xy(hole) for num, hole in part.pin_holes.items()
+                    if isinstance(hole, GridHole) and self.layout.proto.contains(hole)}
+            if not pins:
+                continue
+            dc.SetPen(wx.Pen('#b9c9c4', 1, wx.PENSTYLE_SHORT_DASH))
+            dc.SetBrush(_transparent_brush())
+            xs, ys = zip(*pins.values())
+            if len(pins) == 2 and xs[0] != xs[1] and ys[0] != ys[1]:
+                # The displayed pin positions already include the board flip.
+                # Extend the outline by 8 px along and across the pin axis.
+                dx, dy = xs[1] - xs[0], ys[1] - ys[0]
+                scale = 8 / math.hypot(dx, dy)
+                ux, uy = dx * scale, dy * scale
+                dc.DrawPolygon([
+                    (round(xs[i] + end * ux - side * uy),
+                     round(ys[i] + end * uy + side * ux))
+                    for i, end, side in ((0, -1, -1), (1, 1, -1),
+                                         (1, 1, 1), (0, -1, 1))
+                ])
+                cx, cy = sum(xs) // 2, sum(ys) // 2
+            else:
+                x, y = min(xs) - 8, min(ys) - 8
+                w, h = max(xs) - x + 8, max(ys) - y + 8
+                dc.DrawRoundedRectangle(x, y, w, h, 3)
+                cx, cy = x + w // 2, y - 1
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            dc.SetBrush(wx.Brush('#253734'))
+            dc.SetTextForeground('#f3f8f6')
+            tw, th = dc.GetTextExtent(ref)
+            tx, ty = cx - tw // 2, cy - th // 2
+            dc.DrawRoundedRectangle(tx - 2, ty, tw + 4, th, 2)
+            dc.DrawText(ref, tx, ty)
+            for num, (px, py) in pins.items():
+                text = str(num)
+                tw, th = dc.GetTextExtent(text)
+                dx, dy = px + 7 - tw // 2, py + 7 - th // 2
+                dc.SetBrush(wx.Brush('#8a491a' if num == 1 else '#253734'))
+                dc.DrawRoundedRectangle(dx - 1, dy, tw + 2, th, 2)
+                dc.DrawText(text, dx, dy)
+
     def _draw_components(self, dc: wx.DC) -> None:
         for ref, placed in self.board.placements.items():
             if ref == self._pin_drag_ref:
@@ -5030,6 +5072,11 @@ class BreadboardCanvas(wx.Panel):
         # not from hole coordinates — handle them before the hole-based path.
         if comp_def.is_module:
             self._draw_module_component(dc, comp_def, placed, ref, selected)
+            return
+
+        if comp_def.is_to220:
+            self._draw_to220(dc, comp_def, ref, placed.pin_holes, placed.flipped,
+                             selected, delete_hover)
             return
 
         lay = self.layout
@@ -6879,6 +6926,94 @@ class BreadboardCanvas(wx.Panel):
         ly = int(my - ux * (body_h / 2 + 3)) - th // 2
         dc.DrawText(ref, lx, ly)
 
+    def _to220_points(self, pin_holes, turns):
+        """Project missing leads for drawing only, never for electrical connections."""
+        points = [self.layout.hole_xy(pin_holes[i]) if i in pin_holes else None
+                  for i in (1, 2, 3)]
+        if all(points):
+            return points
+        for index, point in enumerate(points):
+            if point is None:
+                continue
+            dx, dy = rotate_offset(PITCH, 0, int(turns))
+            hole = pin_holes[index + 1]
+            if (self.layout.board_layout == 'sunny-11' and isinstance(hole, TieHole)
+                    and hole.section in (0, 1)):
+                dx, dy = dy, dx
+            x, y = point
+            return [(x + (i - index) * dx, y + (i - index) * dy) for i in range(3)]
+        return None
+
+    @staticmethod
+    def _to220_rect(points):
+        """Top view of the upright package, centred on pin 2."""
+        if not points:
+            return None
+        first, mid, last = points
+        width, depth = 3 * PITCH + 4, PITCH + 6
+        if abs(last[1] - first[1]) > abs(last[0] - first[0]):
+            width, depth = depth, width
+        return wx.Rect(mid[0] - width // 2, mid[1] - depth // 2, width, depth)
+
+    def _draw_to220(self, dc, comp_def, ref, pin_holes, turns, selected=False,
+                    delete_hover=False, ghost=False):
+        pins = self._to220_points(pin_holes, turns)
+        rect = self._to220_rect(pins)
+        if not rect:
+            return
+        invalid = len(pin_holes) != 3 or not self._pin_holes_valid(pin_holes)
+        if selected or delete_hover or invalid:
+            dc.SetBrush(_transparent_brush())
+            dc.SetPen(wx.Pen('#ff4444' if delete_hover or invalid else '#00ccff', 3))
+            dc.DrawRoundedRectangle(wx.Rect(rect).Inflate(3), 4)
+
+        # The tab is behind the marked face: above pins 1→3 when they run
+        # left to right. Use screen coordinates for portrait layouts too.
+        horizontal = rect.width > rect.height
+        axis = 0 if horizontal else 1
+        direction = 1 if pins[2][axis] > pins[0][axis] else -1
+        cx, cy = pins[1]
+
+        def point(along, front):
+            if horizontal:
+                return cx + along, cy + direction * front
+            return cx - direction * front, cy + along
+
+        dc.SetBrush(wx.Brush('#878c91' if ghost else '#292c30'))
+        dc.SetPen(wx.Pen('#181a1d', 1))
+        dc.DrawRoundedRectangle(rect, 2)
+        half = max(rect.width, rect.height) // 2 - 1
+        back = -min(rect.width, rect.height) // 2
+        # Only the thin edge of the metal tab is visible from above.
+        dc.SetBrush(wx.Brush('#d6dbe0' if ghost else '#a9afb5'))
+        dc.SetPen(wx.TRANSPARENT_PEN)
+        x1, y1 = point(-half, back + 1)
+        x2, y2 = point(half, back + 5)
+        dc.DrawRectangle(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+        for offset, color in ((1, '#e2e6e9'), (5, '#53595f')):
+            dc.SetPen(wx.Pen(color, 1))
+            dc.DrawLine(*point(-half, back + offset), *point(half, back + offset))
+
+        def caption(text, along, front):
+            x, y = point(along, front)
+            w, h = dc.GetTextExtent(text)
+            if horizontal:
+                dc.DrawText(text, x - w // 2, y - h // 2)
+            else:
+                dc.DrawRotatedText(text, x - h // 2, y + w // 2, 90)
+
+        dc.SetBackgroundMode(wx.TRANSPARENT)
+        dc.SetTextForeground('#ffffff')
+        dc.SetFont(wx.Font(6, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        comp = self.netlist.components.get(ref) if self.netlist else None
+        value = comp.value if comp else comp_def.type_id
+        text = f'{ref}  {value}'
+        caption(text if dc.GetTextExtent(text).Width < 2 * half - 4 else ref, 0, -1)
+        dc.SetFont(wx.Font(5, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        dc.SetTextForeground('#e1e6e9' if not ghost else '#ffffff')
+        for pin, xy in enumerate(pins, 1):
+            caption(comp_def.pin_names[pin], xy[axis] - pins[1][axis], 7)
+
     def _draw_slider_switch(self, dc: wx.DC, comp_def: ComponentDef,
                              placed: PlacedComponent, ref: str,
                              x_min: int, x_max: int, y_min: int, y_max: int,
@@ -7319,6 +7454,7 @@ class BreadboardCanvas(wx.Panel):
             return
 
         uf = self.board.build_connectivity()
+        pins = schematic_pin_holes(self.board, self.netlist, uf)
 
         segments = []
         unresolved_names: List[str] = []
@@ -7331,7 +7467,7 @@ class BreadboardCanvas(wx.Panel):
             for npin in net.pins:
                 if npin.ref == ref:
                     continue
-                hole = self.board.hole_for_pin(npin.ref, npin.pin)
+                hole = pins.get((npin.ref, npin.pin))
                 if hole is None:
                     continue
                 # That pin may already be wired onward (e.g. into a power
@@ -7412,16 +7548,13 @@ class BreadboardCanvas(wx.Panel):
         for term_name, term_net in self.board.terminal_nets.items():
             if uf.find(Terminal(term_name)) == root:
                 net_names.add(term_net)
-        for ref, placed in self.board.placements.items():
-            if ALL_DEFS.get(placed.type_id) is None:
-                continue
-            nets = self.netlist.nets_for_ref(ref)
-            for pin_num, hole in placed.pin_holes.items():
-                if uf.find(hole) != root:
-                    continue
-                net = nets.get(pin_num)
-                if net:
+        pins = schematic_pin_holes(self.board, self.netlist, uf)
+        for net in self.netlist.nets:
+            for pn in net.pins:
+                hole = pins.get((pn.ref, pn.pin))
+                if hole is not None and uf.find(hole) == root:
                     net_names.add(net.name)
+                    break
         if not net_names:
             return
 
@@ -7431,7 +7564,7 @@ class BreadboardCanvas(wx.Panel):
             if net is None:
                 continue
             for npin in net.pins:
-                hole = self.board.hole_for_pin(npin.ref, npin.pin)
+                hole = pins.get((npin.ref, npin.pin))
                 if hole is None or uf.find(hole) == root:
                     continue   # unplaced, or already connected to the wire start
                 target_xy = self._nearest_reachable_xy(uf, hole, start_xy) \
@@ -7585,6 +7718,12 @@ class BreadboardCanvas(wx.Panel):
                 gc.SetPen(gc.CreatePen(wx.GraphicsPenInfo(
                     wx.Colour(max(0, r0 - 40), max(0, g0 - 40), max(0, b0 - 40))).Width(1)))
                 gc.DrawRoundedRectangle(fx - half_w, fy - half_h, 2 * half_w, 2 * half_h, 3.0)
+            return
+        if comp_def.is_to220:
+            # Keep the entire housing visible even when only pin 1 fits.
+            pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped,
+                                                lenient=True, ref=ghost.ref)
+            self._draw_to220(dc, comp_def, ghost.ref, pin_holes, ghost.flipped, ghost=True)
             return
         try:
             pin_holes = self._resolve_pin_holes(comp_def, ghost.anchor, ghost.flipped,
@@ -8019,6 +8158,18 @@ class BreadboardCanvas(wx.Panel):
                 dc.SetFont(wx.Font(ann.font_size, wx.FONTFAMILY_DEFAULT, style, weight))
                 dc.SetTextForeground(wx.Colour(color))
                 dc.SetBackgroundMode(wx.TRANSPARENT)
+                if ann.fill or ann.width:
+                    tw, th = dc.GetTextExtent(ann.text)
+                    pad = ann.padding
+                    corners = [(-pad, -pad), (tw + pad, -pad),
+                               (tw + pad, th + pad), (-pad, th + pad)]
+                    points = []
+                    for x, y in corners:
+                        dx, dy = rotate_point(x, y, ann.angle)
+                        points.append(wx.Point(round(ann.x + dx), round(ann.y + dy)))
+                    dc.SetBrush(wx.Brush(wx.Colour(ann.fill_color)) if ann.fill else _transparent_brush())
+                    dc.SetPen(wx.Pen(wx.Colour(ann.border_color), ann.width) if ann.width else wx.TRANSPARENT_PEN)
+                    dc.DrawPolygon(points)
                 dc.DrawRotatedText(ann.text, int(ann.x), int(ann.y), ann.angle)
             elif isinstance(ann, DrawTextBox):
                 bx = int(min(ann.x1, ann.x2)); by = int(min(ann.y1, ann.y2))
@@ -8028,7 +8179,7 @@ class BreadboardCanvas(wx.Panel):
                     dc.SetBrush(wx.Brush(wx.Colour('#ffcccc' if is_hover else ann.fill_color)))
                 else:
                     dc.SetBrush(_transparent_brush())
-                dc.SetPen(wx.Pen(wx.Colour(border_color), ann.width))
+                dc.SetPen(wx.Pen(wx.Colour(border_color), ann.width) if ann.width else wx.TRANSPARENT_PEN)
                 dc.DrawRectangle(bx, by, bw, bh)
                 self._draw_textbox_contents(dc, ann, bx, by, bw, bh, is_hover)
             # Resize handles for selected annotation
@@ -8093,7 +8244,12 @@ class BreadboardCanvas(wx.Panel):
             return
 
         ICON_R = 11   # background circle radius
-        for cx, cy, kind in self._validation_icons:
+        for anchors, kind in self._validation_icons:
+            points = [xy for hole in anchors if (xy := self.layout.hole_xy(hole)) is not None]
+            if not points:
+                continue
+            cx = sum(x for x, _ in points) // len(points)
+            cy = sum(y for _, y in points) // len(points) - 14
             if kind == IssueKind.SHORT:
                 bg_color  = '#cc2222'
                 symbol    = '⚡'
@@ -8121,6 +8277,7 @@ class BreadboardCanvas(wx.Panel):
             dc.DrawText(symbol, cx - tw // 2, cy - th // 2)
 
     def _draw_sim_overlay(self, dc: wx.DC) -> None:
+        self._voltage_rects.clear()
         if not self.show_voltage_labels or self._sim_result is None:
             return
         if getattr(self._sim_result, 'net_voltages', None):
@@ -8136,7 +8293,8 @@ class BreadboardCanvas(wx.Panel):
 
         # One label per net — pick the first hole encountered for each net name.
         net_hole: dict = {}
-        for ref, placed in self.board.placements.items():
+        pins = schematic_pin_holes(self.board, self.netlist, self.board.build_connectivity())
+        for ref in self.board.placements:
             nets_for = self.netlist.nets_for_ref(ref)
             for pin_num, net in nets_for.items():
                 if net.name in net_hole:
@@ -8144,7 +8302,7 @@ class BreadboardCanvas(wx.Panel):
                 voltage = self._sim_result.net_voltages.get(net.name)
                 if voltage is None:
                     continue
-                hole = placed.pin_holes.get(pin_num)
+                hole = pins.get((ref, pin_num))
                 if hole is None:
                     continue
                 xy = self.layout.hole_xy(hole)
@@ -8152,22 +8310,59 @@ class BreadboardCanvas(wx.Panel):
                     continue
                 net_hole[net.name] = (xy, voltage)
 
-        for net_name, (xy, voltage) in net_hole.items():
-            cx, cy = xy
+        # Reserve hand-placed labels first. Keep automatic labels away from
+        # measured pins and try nearby positions before moving further out.
+        occupied = [wx.Rect(x - 5, y - 5, 11, 11) for (x, y), _ in net_hole.values()]
+        bounds = wx.Rect(0, 0, self.layout.total_width(), self.layout.total_height)
+        labels = {}
+        for name in sorted(net_hole, key=lambda n: n not in self.voltage_offsets):
+            (cx, cy), voltage = net_hole[name]
             label = f'{voltage:.2f}V'
             tw, th = dc.GetTextExtent(label)
-            bx = cx + 4
-            by = cy - th - 5
+            w, h = tw + 4, th + 2
+            if name in self.voltage_offsets:
+                dx, dy = self.voltage_offsets[name]
+                rect = wx.Rect(cx + dx, cy + dy, w, h)
+            else:
+                rect = self._free_voltage_rect(cx, cy, w, h, bounds, occupied)
+            occupied.append(wx.Rect(rect).Inflate(3))
+            labels[name] = (rect, label, (cx, cy))
 
-            # Indicator line from the measured hole to the label
-            dc.SetPen(wx.Pen('#1a1a6a', 1))
-            dc.DrawLine(cx, cy, bx, by + th + 2)
+        # Draw all leaders underneath the labels and manual labels on top.
+        dc.SetPen(wx.Pen('#1a1a6a', 1))
+        for rect, _, (cx, cy) in labels.values():
+            dc.DrawLine(cx, cy, max(rect.x, min(cx, rect.Right)),
+                        max(rect.y, min(cy, rect.Bottom)))
+        dc.SetBrush(wx.Brush('#1a1a6a'))
+        dc.SetTextForeground('#e0e0ff')
+        for name in reversed(labels):
+            rect, label, anchor = labels[name]
+            self._voltage_rects[name] = (rect, anchor)
+            dc.DrawRoundedRectangle(rect, 2)
+            dc.DrawText(label, rect.x + 2, rect.y + 1)
 
-            dc.SetBrush(wx.Brush('#1a1a6a'))
-            dc.SetPen(wx.Pen('#1a1a6a', 0))
-            dc.DrawRoundedRectangle(bx, by, tw + 4, th + 2, 2)
-            dc.SetTextForeground('#e0e0ff')
-            dc.DrawText(label, bx + 2, by + 1)
+    @staticmethod
+    def _free_voltage_rect(cx, cy, w, h, bounds, occupied):
+        # Search expanding rings. Prefer staying inside the board image,
+        # but allow overflow when the board is too crowded to fit all labels.
+        fallback = None
+        for radius in range(1, len(occupied) + 2):
+            for i in range(radius + 1):
+                j = radius - i
+                dx = (i - 1) * (w + 4) + 12 if i else -w // 2
+                dy = (j - 1) * (h + 4) + 15 if j else -h // 2
+                for x in (cx + dx, cx - dx - w) if i else (cx + dx,):
+                    for y in (cy - dy - h, cy + dy) if j else (cy + dy,):
+                        rect = wx.Rect(x, y, w, h)
+                        if any(rect.Intersects(other) for other in occupied):
+                            continue
+                        if bounds.Contains(rect):
+                            return rect
+                        if fallback is None:
+                            fallback = rect
+            if fallback is not None and radius >= 4:
+                return fallback
+        return fallback or wx.Rect(cx, cy - h - 15, w, h)
 
     def _draw_net_labels(self, dc: wx.DC) -> None:
         """Draw a legend box in the bottom-right corner listing signal nets.

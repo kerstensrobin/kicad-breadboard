@@ -365,6 +365,19 @@ def scenario_interact():
     dlg = PreferencesDialog(win, win.prefs)
     p = dlg.get_prefs()
     assert (p.board_layout, p.proto_cols, p.proto_rows) == ('stripboard', 20, 12), p
+    assert dlg._ch_strip_dir.IsShown() and not dlg._ch_bus.IsShown()
+    proto_width = dlg.GetSize().width
+    choice = dlg._ch_layout
+    for index in (2, 7, 8, 0, 1, 3, 4, 5, 6, 7, 8):
+        choice.SetSelection(index)
+        choice.ProcessWindowEvent(wx.CommandEvent(wx.EVT_CHOICE.typeId, choice.GetId()))
+        layout = dlg.get_prefs().board_layout
+        assert dlg._sp_cols.IsShown() == (layout in ('perfboard', 'stripboard'))
+        assert dlg._ch_strip_dir.IsShown() == (layout == 'stripboard')
+        assert dlg._ch_bus.IsShown() == (layout == 'perfboard')
+        if layout not in ('perfboard', 'stripboard'):
+            assert dlg.GetSize().width < proto_width
+    assert (dlg.get_prefs().proto_cols, dlg.get_prefs().proto_rows) == (20, 12)
     sz = dlg.GetBestSize()
     print('prefs dialog best size', sz.width, 'x', sz.height)
     dlg.Destroy()

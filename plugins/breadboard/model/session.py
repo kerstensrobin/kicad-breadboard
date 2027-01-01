@@ -79,7 +79,9 @@ def _hole_from_json(data: list) -> Hole:
 # ---------------------------------------------------------------------------
 
 def save_session(board: Breadboard, netlist_path: Optional[str], path: str,
-                 annotations: Optional[list] = None) -> None:
+                 annotations: Optional[list] = None, *,
+                 layout_options: Optional[dict] = None,
+                 voltage_offsets: Optional[dict] = None) -> None:
     """Serialise the current board state to a .kicad_bbrd JSON file."""
     doc: Dict[str, Any] = {
         'version': SESSION_VERSION,
@@ -89,6 +91,11 @@ def save_session(board: Breadboard, netlist_path: Optional[str], path: str,
         'placements': [],
         'wires': [],
     }
+
+    if layout_options:
+        doc['board']['layout_options'] = layout_options
+    if voltage_offsets:
+        doc['voltage_offsets'] = voltage_offsets
 
     if board.proto is not None:
         doc['board']['proto'] = board.proto.to_json()
@@ -230,7 +237,30 @@ def load_session(path: str) -> Dict[str, Any]:
         if isinstance(pos, (list, tuple)) and len(pos) == 2:
             board.set_module_position(ref, int(pos[0]), int(pos[1]))
 
+    options = board_cfg.get('layout_options', {})
+    layout_options = {}
+    if isinstance(options, dict):
+        side = options.get('binding_post_side')
+        if side in ('left', 'right', 'top_left', 'top_center', 'top_right',
+                    'bottom_left', 'bottom_center', 'bottom_right'):
+            layout_options['binding_post_side'] = side
+        count = options.get('num_terminals')
+        if type(count) is int and count in (2, 3, 4):
+            layout_options['num_terminals'] = count
+        for key in ('show_binding_posts', 'show_branding'):
+            if isinstance(options.get(key), bool):
+                layout_options[key] = options[key]
+    if board.layout == 'sunny-11':
+        layout_options['num_terminals'] = 5
+
+    offsets = raw.get('voltage_offsets', {})
     return {
+        'layout_options': layout_options,
+        'voltage_offsets': {
+            name: tuple(pos) for name, pos in offsets.items()
+            if isinstance(pos, list) and len(pos) == 2
+            and all(type(v) is int and abs(v) < 1000000 for v in pos)
+        } if isinstance(offsets, dict) else {},
         'netlist_path': raw.get('netlist', '') or None,
         'board': board,
         'board_layout': board_cfg.get('layout', 'full'),

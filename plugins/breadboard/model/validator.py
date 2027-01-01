@@ -55,8 +55,21 @@ class ValidationResult:
         return '\n'.join(str(i) for i in self.issues)
 
 
+def schematic_pin_holes(board: Breadboard, netlist: Netlist, uf: UnionFind,
+                        *, resolve_isolated: bool = False) -> Dict[Tuple[str, int], Hole]:
+    """Map schematic pins to physical holes without changing saved lead order.
+
+    Interactive lookups use fixed anchors and propagation. Only validation
+    needs the exhaustive search over ambiguous, unanchored groups.
+    """
+    holes = {(ref, pin): hole for ref, part in board.placements.items()
+             for pin, hole in part.pin_holes.items()}
+    holes.update(_symmetric_pin_overrides(board, netlist, uf, resolve_isolated=resolve_isolated))
+    return holes
+
+
 def _symmetric_pin_overrides(
-    board: Breadboard, netlist: Netlist, uf: UnionFind
+    board: Breadboard, netlist: Netlist, uf: UnionFind, *, resolve_isolated: bool = True
 ) -> Dict[Tuple[str, int], Hole]:
     """
     For non-polar 2-pin components (R, L, C) determine whether the student
@@ -174,6 +187,9 @@ def _symmetric_pin_overrides(
             if i not in resolved and try_resolve(i):
                 changed = True
 
+    if not resolve_isolated:
+        return override
+
     # ── Phase 3: exhaustive search for isolated unresolved groups ─────────────
     unresolved = [i for i in range(len(sym)) if i not in resolved]
     if not unresolved:
@@ -273,7 +289,7 @@ def validate(board: Breadboard, netlist: Netlist) -> ValidationResult:
                 ))
 
     # For symmetric (non-polar) components, determine optimal pin-hole mapping
-    pin_override = _symmetric_pin_overrides(board, netlist, uf)
+    pin_holes = schematic_pin_holes(board, netlist, uf, resolve_isolated=True)
 
     # Step 2 — build a map: net_name → list of holes
     # comp_pin_counts tracks only placed-component pins (not terminals) so that
@@ -296,7 +312,7 @@ def validate(board: Breadboard, netlist: Netlist) -> ValidationResult:
         holes: List[Hole] = []
         for pin_node in net.pins:
             key = (pin_node.ref, pin_node.pin)
-            hole = pin_override.get(key) if key in pin_override else board.hole_for_pin(pin_node.ref, pin_node.pin)
+            hole = pin_holes.get(key)
             if hole is not None:
                 holes.append(hole)
         if holes:

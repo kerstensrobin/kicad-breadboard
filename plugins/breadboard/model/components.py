@@ -97,6 +97,7 @@ class ComponentDef:
     is_dip: bool = False                # True → anchor forced to row 'e'
     symmetric: bool = False             # True → non-polar; validator accepts either pin order
     is_module: bool = False             # True → draw as PCB board (Arduino/RPi style)
+    is_to220: bool = False              # Upright package with a rear metal tab
 
     @property
     def pin_count(self) -> int:
@@ -334,6 +335,7 @@ def _make_to220_regulator(type_id: str, pin_names: Dict[int, str]) -> ComponentD
     return ComponentDef(
         type_id=type_id,
         display_name=f'{type_id} (TO-220)',
+        is_to220=True,
         ref_prefix='U',
         pin_offsets={1: PinOffset(0), 2: PinOffset(1), 3: PinOffset(2)},
         pin_names=pin_names,

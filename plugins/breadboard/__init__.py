@@ -14,8 +14,12 @@ Tools > External Plugins > Breadboard Builder.
 """
 import os
 
-try:
-    import pcbnew
+
+def _register_action():
+    try:
+        import pcbnew
+    except ImportError:
+        return
 
     class BreadboardPlugin(pcbnew.ActionPlugin):
         def defaults(self):
@@ -46,6 +50,6 @@ try:
 
     BreadboardPlugin().register()
 
-except ImportError:
-    # Running outside KiCad (e.g. standalone / testing)
-    pass
+
+if not os.environ.get('BREADBOARD_IPC'):
+    _register_action()

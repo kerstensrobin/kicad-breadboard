@@ -1,0 +1,19 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.kerstensrobin.breadboard.local",
+  "name": "Breadboard Builder",
+  "description": "Build and validate a virtual breadboard from a KiCad schematic.",
+  "runtime": {"type": "exec"},
+  "actions": [
+    {
+      "identifier": "open",
+      "name": "Breadboard Builder",
+      "description": "Open Breadboard Builder for this project",
+      "scopes": ["schematic", "pcb"],
+      "entrypoint": "launch.py",
+      "show-button": true,
+      "icons-light": ["icon.png"],
+      "icons-dark": ["icon.png"]
+    }
+  ]
+}

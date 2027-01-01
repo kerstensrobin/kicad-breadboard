@@ -31,6 +31,7 @@ from .canvas import (BreadboardCanvas, CanvasLayout,
                      PROTO_BOARD_COLORS, PROTO_FINISHES)
 from .tray import ComponentTray
 from .prefs import Preferences, save_prefs, load_prefs
+from .model.validator import schematic_pin_holes
 from .model import (
     Breadboard, Netlist,
     parse_netlist, find_netlist, find_schematic,
@@ -68,6 +69,7 @@ ID_ZOOM_IN      = wx.NewIdRef()
 ID_ZOOM_OUT     = wx.NewIdRef()
 ID_ZOOM_FIT     = wx.NewIdRef()
 ID_ROTATE_VIEW  = wx.NewIdRef()
+ID_FLIP_BOARD   = wx.NewIdRef()
 ID_UNDO         = wx.NewIdRef()
 ID_REDO         = wx.NewIdRef()
 ID_SIMULATE     = wx.NewIdRef()
@@ -270,7 +272,7 @@ def _kicad_icon(name: str, size: int = 20, scale: float = 1.0) -> 'wx.Bitmap':
 
 class BreadboardWindow(wx.Frame):
 
-    def __init__(self, parent=None, project_path: Optional[str] = None):
+    def __init__(self, parent=None, project_path: Optional[str] = None, *, source=None):
         super().__init__(
             parent,
             title=APP_TITLE,
@@ -278,6 +280,7 @@ class BreadboardWindow(wx.Frame):
             style=wx.DEFAULT_FRAME_STYLE,
         )
 
+        self._source = source
         self.prefs = load_prefs()
         self.board = self._new_board()
         self.netlist: Optional[Netlist] = None
@@ -294,7 +297,11 @@ class BreadboardWindow(wx.Frame):
 
         self._set_icon()
 
-        if project_path:
+        if source is not None:
+            self._project_path = source.directory
+            self.SetTitle(f'{APP_TITLE} — {source.name} (KiCad 11)')
+            self._on_update(None)
+        elif project_path:
             self._auto_load_netlist(project_path)
 
         self.Centre()
@@ -322,8 +329,11 @@ class BreadboardWindow(wx.Frame):
 
     def _make_layout(self) -> CanvasLayout:
         p = self.prefs
-        return CanvasLayout(self.board.layout, p.binding_post_side, p.show_branding,
-                            p.rail_split, p.num_terminals, proto=self.board.proto)
+        layout = CanvasLayout(self.board.layout, p.binding_post_side, p.show_branding,
+                              p.rail_split, p.num_terminals, proto=self.board.proto)
+        if self.board.proto is not None:
+            layout.solder_side = self.canvas.layout.solder_side
+        return layout
 
     def _apply_proto_appearance(self) -> None:
         p = self.prefs
@@ -628,6 +638,8 @@ class BreadboardWindow(wx.Frame):
         r = hk_row('Del', 'Delete sel.', left_grid, r)
         r = hk_row('R-click', 'Rotate', left_grid, r)
         r = hk_row('X', 'Cut track', left_grid, r)
+        self._cut_hotkey = [left_grid.FindItemAtPosition((r - 1, col)).GetWindow()
+                            for col in (0, 1)]
         r = hk_head('File', left_grid, r)
         r = hk_row('Ctrl+O', 'Open', left_grid, r)
         r = hk_row('Ctrl+S', 'Save', left_grid, r)
@@ -692,7 +704,7 @@ class BreadboardWindow(wx.Frame):
         inner_splitter.SetSashGravity(1.0)
 
         # Connect tray → canvas placement flow
-        self.tray.on_pick = lambda comp_def, ref: self.canvas.begin_place(comp_def, ref)
+        self.tray.on_pick = self._pick_component
         self.tray.on_rpi_label_mode = lambda v: self.canvas.set_rpi_long_labels(v)
         self.tray.on_color_changed = lambda: self.canvas.Refresh()
         self.canvas.on_placed = self._on_canvas_placed
@@ -730,9 +742,6 @@ class BreadboardWindow(wx.Frame):
         # --- Wiring ---
         vt.AddTool(ID_WIRE, 'Wire', _local_icon('wire_tool_64.png', _ico),
                    shortHelp='Draw jumper wire  [W]', kind=wx.ITEM_CHECK)
-        vt.AddTool(ID_CUT, 'Cut track', _local_icon('cut_tool_64.png', _ico),
-                   shortHelp='Stripboard: cut / un-cut a copper strip — click a hole '
-                             'or the strip between two holes  [X]', kind=wx.ITEM_CHECK)
         vt.AddSeparator()
 
         # --- Annotation drawing tools ---
@@ -750,7 +759,7 @@ class BreadboardWindow(wx.Frame):
                    shortHelp='Place text annotation — click position, type text', kind=wx.ITEM_CHECK)
         vt.AddTool(ID_DRAW_TEXTBOX, 'Text Box',
                    _kicad_icon('add_textbox_24.png', _ico),
-                   shortHelp='Draw a text box — drag to define the box, then type text', kind=wx.ITEM_CHECK)
+                   shortHelp='Draw a text box — click two opposite corners, then type text', kind=wx.ITEM_CHECK)
         vt.AddSeparator()
 
         # --- Delete ---
@@ -771,7 +780,7 @@ class BreadboardWindow(wx.Frame):
         file_menu.Append(ID_OPEN,   'Open netlist…\tCtrl+O',
                          'Load a KiCad .net file')
         file_menu.Append(ID_UPDATE, 'Update from schematic',
-                         'Re-export and reload netlist via kicad-cli')
+                         'Refresh components and connections from the schematic')
         file_menu.AppendSeparator()
         file_menu.Append(ID_SAVE,   'Save session…\tCtrl+S',
                          'Save current placements and wires to a .kicad_bbrd file')
@@ -782,16 +791,6 @@ class BreadboardWindow(wx.Frame):
         file_menu.AppendSeparator()
         file_menu.Append(wx.ID_EXIT, 'Quit\tAlt+F4')
         menu_bar.Append(file_menu, '&File')
-
-        board_menu = wx.Menu()
-        board_menu.Append(ID_CUT, 'Cut track tool  [X]',
-                          'Toggle stripboard track cuts by clicking holes or strip gaps')
-        board_menu.Append(ID_AUTO_CUT, 'Cut strips under ICs',
-                          'Isolate the pins of every placed DIP IC on a stripboard')
-        board_menu.Append(ID_CLEAR_CUTS, 'Remove all track cuts',
-                          'Restore every cut copper strip')
-        menu_bar.Append(board_menu, '&Board')
-        self._board_menu = board_menu
 
         help_menu = wx.Menu()
         help_menu.Append(ID_HELP_UPDATES, 'Check for updates…',
@@ -834,7 +833,7 @@ class BreadboardWindow(wx.Frame):
         except Exception:
             pass
         tb.AddTool(ID_CLEAR, 'Clear Board', _clear_icon,
-                   shortHelp='Remove all placed components and wires')
+                   shortHelp='Remove all components, wires, cuts, annotations and probes')
         tb.AddSeparator()
 
         # Zoom
@@ -852,7 +851,7 @@ class BreadboardWindow(wx.Frame):
         _update_icon_name = ('update_bbrd_from_sch_dark_64.png' if _is_dark_mode()
                              else 'update_bbrd_from_sch_64.png')
         tb.AddTool(ID_UPDATE, 'Update', _local_icon(_update_icon_name, _ico),
-                   shortHelp='Re-export netlist from .kicad_sch and reload (requires kicad-cli)')
+                   shortHelp='Update components and connections from the schematic')
         tb.AddSeparator()
 
         # Interaction modes
@@ -869,22 +868,11 @@ class BreadboardWindow(wx.Frame):
             'Wire colour — Auto cycles through colours each wire; pick one to fix it.')
         self._wire_color_choice.Bind(wx.EVT_CHOICE, self._on_wire_color_choice)
         tb.AddControl(self._wire_color_choice)
-        tb.AddControl(wx.StaticText(tb, label=' '))
-        self._wire_style_choice = wx.Choice(tb, choices=_WIRE_STYLE_LABELS)
-        self._wire_style_choice.SetSelection(0)
-        self._wire_style_choice.SetToolTip(
-            'Wire type — jumper (insulated, component side), bare tinned wire run on '
-            'the solder side, or a solder bridge between two neighbouring pads.')
-        self._wire_style_choice.Bind(wx.EVT_CHOICE, self._on_wire_style_choice)
-        tb.AddControl(self._wire_style_choice)
+        self._wire_style_choice = None
+        self._flip_button = None
         tb.AddTool(ID_DELETE, 'Delete', _kicad_icon('delete_cursor_24.png', _ico),
                    shortHelp='Delete a component or wire  [D]',
                    kind=wx.ITEM_CHECK)
-        tb.AddTool(ID_CUT, 'Cut track', _local_icon('cut_tool_64.png', _ico),
-                   shortHelp='Stripboard: cut / un-cut a copper strip  [X]',
-                   kind=wx.ITEM_CHECK)
-        tb.AddTool(ID_AUTO_CUT, 'Cut under ICs', _local_icon('auto_cut_64.png', _ico),
-                   shortHelp='Stripboard: cut every strip that runs between the pins of a placed IC')
         tb.AddSeparator()
 
         # Validate / simulate / clear labels
@@ -926,6 +914,7 @@ class BreadboardWindow(wx.Frame):
         self.Bind(wx.EVT_TOOL, self._on_zoom_out, id=ID_ZOOM_OUT)
         self.Bind(wx.EVT_TOOL, self._on_zoom_fit, id=ID_ZOOM_FIT)
         self.Bind(wx.EVT_TOOL, self._on_rotate_view, id=ID_ROTATE_VIEW)
+        self.Bind(wx.EVT_MENU, self._on_flip_board, id=ID_FLIP_BOARD)
         self.Bind(wx.EVT_TOOL, lambda _: self.canvas.undo(), id=ID_UNDO)
         self.Bind(wx.EVT_TOOL, lambda _: self.canvas.redo(), id=ID_REDO)
         self.Bind(wx.EVT_MENU, self._on_prefs,          id=ID_PREFS)
@@ -949,13 +938,17 @@ class BreadboardWindow(wx.Frame):
 
     def _set_mode(self, mode: str) -> None:
         """Switch canvas mode and keep both toolbars in sync."""
+        if self.canvas.layout.solder_side and mode in (
+                MODE_DRAW_LINE, MODE_DRAW_RECT, MODE_DRAW_CIRCLE, MODE_DRAW_TEXT, MODE_DRAW_TEXTBOX):
+            self._on_flip_board(None)
         self.canvas.set_mode(mode)
         # Top toolbar: Select/Wire are ITEM_RADIO; Delete is ITEM_CHECK
         self.toolbar.ToggleTool(ID_SELECT, mode == MODE_SELECT)
         self.toolbar.ToggleTool(ID_WIRE,   mode == MODE_WIRE)
         self.toolbar.ToggleTool(ID_DELETE, mode == MODE_DELETE)
-        self.toolbar.ToggleTool(ID_CUT,    mode == MODE_CUT)
-        self._vtoolbar.ToggleTool(ID_CUT,  mode == MODE_CUT)
+        if self.toolbar.GetToolPos(ID_CUT) != wx.NOT_FOUND:
+            self.toolbar.ToggleTool(ID_CUT, mode == MODE_CUT)
+            self._vtoolbar.ToggleTool(ID_CUT, mode == MODE_CUT)
         # Right vtoolbar: all ITEM_CHECK, managed manually
         self._vtoolbar.ToggleTool(ID_SELECT,        mode == MODE_SELECT)
         self._vtoolbar.ToggleTool(ID_NET_HIGHLIGHT,  mode == MODE_NET_HIGHLIGHT)
@@ -981,7 +974,7 @@ class BreadboardWindow(wx.Frame):
         elif mode == MODE_DRAW_TEXT:
             self.SetStatusText('Mode: Add Text — click where to place the annotation  [Esc] exit', 1)
         elif mode == MODE_DRAW_TEXTBOX:
-            self.SetStatusText('Mode: Text Box — drag to define box, release to enter text  [Esc] cancel', 1)
+            self.SetStatusText('Mode: Text Box — click two opposite corners, then enter text  [Esc] cancel', 1)
         elif mode == MODE_DELETE:
             self.SetStatusText('Mode: Delete — click component, wire, or annotation  [Esc] cancel', 1)
         elif mode == MODE_CUT:
@@ -1042,21 +1035,48 @@ class BreadboardWindow(wx.Frame):
         self.canvas.set_wire_color(WIRE_COLORS[idx - 1] if idx > 0 else None)
 
     def _on_wire_style_choice(self, _evt) -> None:
+        if self._wire_style_choice is None:
+            return
         idx = self._wire_style_choice.GetSelection()
-        self.canvas.wire_style = WIRE_STYLES[idx] if 0 <= idx < len(WIRE_STYLES) else 'jumper'
+        style = WIRE_STYLES[idx] if 0 <= idx < len(WIRE_STYLES) else 'jumper'
+        if (style != 'jumper') != self.canvas.layout.solder_side:
+            self._on_flip_board(None)
+        self.canvas.wire_style = style
         self._wire_color_choice.Enable(self.canvas.wire_style == 'jumper')
         self._set_mode(MODE_WIRE)
 
-    def _on_cut_tool(self, _evt) -> None:
+    def _pick_component(self, comp_def, ref):
+        if self.canvas.layout.solder_side:
+            self._on_flip_board(None)
+        self.canvas.begin_place(comp_def, ref)
+
+    def _on_flip_board(self, _evt):
         if self.board.proto is None:
-            self._set_mode(self.canvas.mode)   # re-sync the toggle state
-            self.SetStatusText('Track cuts need a stripboard (or a perfboard with bus strips) — '
-                               'choose one in Preferences → Prototype board.', 0)
             return
-        self._set_mode(MODE_SELECT if self.canvas.mode == MODE_CUT else MODE_CUT)
+        c = self.canvas
+        if c.HasCapture():
+            self._flip_button.SetValue(c.layout.solder_side)
+            return
+        self._set_mode(MODE_SELECT)
+        c.layout.solder_side = not c.layout.solder_side
+        back = c.layout.solder_side
+        self._flip_button.SetValue(back)
+        c.wire_style = 'bare' if back else 'jumper'
+        self._wire_style_choice.SetSelection(WIRE_STYLES.index(c.wire_style))
+        self._wire_color_choice.Enable(c.wire_style == 'jumper')
+        self.SetStatusText('Solder side — mirrored left to right' if back else 'Component side', 0)
+        c.SetFocus()
+        c.Refresh()
+
+    def _has_strips(self) -> bool:
+        return self.board.layout == 'stripboard' or bool(self.board.bus_rows())
+
+    def _on_cut_tool(self, _evt) -> None:
+        if self._has_strips():
+            self._set_mode(MODE_SELECT if self.canvas.mode == MODE_CUT else MODE_CUT)
 
     def _on_auto_cut(self, _evt) -> None:
-        if self.board.proto is None:
+        if self.board.layout != 'stripboard':
             self.SetStatusText('Cutting strips under ICs needs a stripboard layout.', 0)
             return
         n = self.canvas.auto_cut_dips()
@@ -1067,24 +1087,72 @@ class BreadboardWindow(wx.Frame):
         n = self.canvas.clear_cuts()
         self.SetStatusText(f'Removed {n} track cut(s).' if n else 'There are no track cuts.', 0)
 
+    def _show_cut_hotkey(self) -> None:
+        for widget in self._cut_hotkey:
+            widget.Show(self.prefs.show_hotkeys and self._has_strips())
+
     def _update_proto_tools(self) -> None:
-        """Enable the stripboard-only tools only where they apply."""
-        is_proto = self.board.proto is not None
-        has_strips = is_proto and (self.board.layout == 'stripboard' or bool(self.board.bus_rows()))
-        for tb in (self.toolbar, self._vtoolbar):
-            tb.EnableTool(ID_CUT, has_strips)
-        self.toolbar.EnableTool(ID_AUTO_CUT, self.board.layout == 'stripboard')
-        mb = self.GetMenuBar()
-        if mb:
-            mb.Enable(ID_CUT, has_strips)
-            mb.Enable(ID_AUTO_CUT, self.board.layout == 'stripboard')
-            mb.Enable(ID_CLEAR_CUTS, has_strips)
-        if not has_strips and self.canvas.mode == MODE_CUT:
-            self._set_mode(MODE_SELECT)
-        if not is_proto and self._wire_style_choice.GetSelection() == 2:
-            self._wire_style_choice.SetSelection(0)
+        """Only offer soldering and cutting tools on boards with matching copper."""
+        tb = self.toolbar
+        vt = self._vtoolbar
+        is_strip = self.board.layout == 'stripboard'
+        has_strips = self._has_strips()
+        if self.canvas.mode in (MODE_CUT, MODE_WIRE):
+            self._set_mode(MODE_SELECT)  # discard any endpoint from the previous layout
+
+        if self.board.proto is None:
+            if self._flip_button is not None:
+                tb.DeleteTool(self._flip_button.GetId())
+                self._flip_button = None
+            if self._wire_style_choice is not None:
+                tb.DeleteTool(self._wire_style_choice.GetId())
+                self._wire_style_choice = None
             self.canvas.wire_style = 'jumper'
             self._wire_color_choice.Enable(True)
+        elif self._wire_style_choice is None:
+            self._flip_button = wx.ToggleButton(tb, label='Flip Board', style=wx.BU_EXACTFIT)
+            self._flip_button.SetToolTip('Flip between component and mirrored solder sides  [F]')
+            self._flip_button.Bind(wx.EVT_TOGGLEBUTTON, self._on_flip_board)
+            tb.InsertControl(tb.GetToolPos(ID_ROTATE_VIEW) + 1, self._flip_button)
+            choice = wx.Choice(tb, choices=_WIRE_STYLE_LABELS)
+            choice.SetSelection(0)
+            choice.SetToolTip('Wire type: insulated jumper, bare wire or solder bridge.')
+            choice.Bind(wx.EVT_CHOICE, self._on_wire_style_choice)
+            tb.InsertControl(tb.GetToolPos(ID_DELETE), choice)
+            self._wire_style_choice = choice
+
+        for bar, tool_id in ((tb, ID_AUTO_CUT), (tb, ID_CUT), (vt, ID_CUT)):
+            if bar.GetToolPos(tool_id) != wx.NOT_FOUND:
+                bar.DeleteTool(tool_id)
+        menus = self.GetMenuBar()
+        board_index = menus.FindMenu('Board')
+        if board_index != wx.NOT_FOUND:
+            menus.Remove(board_index).Destroy()
+        if self.board.proto is not None:
+            menu = wx.Menu()
+            menu.Append(ID_FLIP_BOARD, 'Flip Board  [F]')
+            menus.Insert(1, menu, '&Board')
+        if has_strips:
+            size = self.FromDIP(24)
+            for bar, after in ((tb, ID_DELETE), (vt, ID_WIRE)):
+                bar.InsertTool(bar.GetToolPos(after) + 1, ID_CUT, 'Cut track',
+                               _local_icon('cut_tool_64.png', size), kind=wx.ITEM_CHECK,
+                               shortHelp='Toggle a track cut at a hole or between holes  [X]')
+            menu.AppendSeparator()
+            menu.Append(ID_CUT, 'Cut track tool  [X]')
+            if is_strip:
+                tb.InsertTool(tb.GetToolPos(ID_CUT) + 1, ID_AUTO_CUT, 'Cut under ICs',
+                              _local_icon('auto_cut_64.png', size),
+                              shortHelp='Cut strips between the pin rows of placed ICs')
+                menu.Append(ID_AUTO_CUT, 'Cut strips under ICs')
+            menu.Append(ID_CLEAR_CUTS, 'Remove all track cuts')
+        tb.Realize()
+        vt.Realize()
+        vt.GetParent().Layout()
+        self._show_cut_hotkey()
+        self._tray_panel.Layout()
+        self._tray_panel.FitInside()
+
         label = {'perfboard': 'Perfboard', 'stripboard': 'Stripboard'}.get(self.board.layout)
         if label and self.board.proto is not None:
             sp = self.board.proto
@@ -1146,13 +1214,14 @@ class BreadboardWindow(wx.Frame):
             return
 
         key = evt.GetKeyCode()
-        if key in (ord('W'), ord('w')):
+        if key in (ord('F'), ord('f')) and not evt.HasModifiers() and self.board.proto:
+            self._on_flip_board(evt)
+        elif key in (ord('W'), ord('w')):
             self._set_mode(MODE_WIRE)
         elif key in (ord('D'), ord('d')):
             self._set_mode(MODE_DELETE)
         elif key in (ord('X'), ord('x')) and not evt.ControlDown():
-            if self.board.proto is not None:
-                self._set_mode(MODE_SELECT if self.canvas.mode == MODE_CUT else MODE_CUT)
+            self._on_cut_tool(evt)
         elif key == wx.WXK_ESCAPE:
             self._set_mode(MODE_SELECT)
         elif key in (wx.WXK_DELETE, wx.WXK_BACK):
@@ -1215,6 +1284,8 @@ class BreadboardWindow(wx.Frame):
     def _find_kicad_cli() -> str:
         import shutil
         import sys
+        if os.environ.get('BREADBOARD_IPC'):
+            return str(Path.home() / '.local/bin/kicad-cli11')
         cli = shutil.which('kicad-cli')
         if cli:
             return cli
@@ -1278,20 +1349,36 @@ class BreadboardWindow(wx.Frame):
         return net_path
 
     def _on_update(self, _evt) -> None:
-        """Re-export the netlist from the .kicad_sch via kicad-cli and reload."""
-        if not self._project_path:
-            wx.MessageBox(
-                'No project loaded yet.\n'
-                'Use "Open netlist" first, or launch the plugin from KiCad.',
-                'Update from schematic', wx.OK | wx.ICON_INFORMATION, self)
-            return
-
-        net_path = self._export_netlist(silent=False)
-        if net_path is None:
-            return
-
-        # Reload the freshly-written netlist, keeping existing placements
-        self._load_netlist(str(net_path))
+        """Refresh from the live editor when launched by KiCad 11."""
+        if self._source is not None:
+            try:
+                with wx.BusyCursor():
+                    netlist = self._source.read()
+            except Exception as exc:
+                self.SetStatusText('Could not refresh from KiCad. Previous data retained.', 0)
+                wx.MessageBox(f'{exc}\n\nCheck the schematic and try Update again.',
+                              'Update from schematic', wx.OK | wx.ICON_ERROR, self)
+                return
+            affected = [ref for ref, placed in self.board.placements.items()
+                        if ref not in netlist.components or
+                        self._component_type(netlist.components[ref]) != placed.type_id]
+            if affected and wx.MessageBox(
+                    'This update will remove these placements because the references or '
+                    'component types changed:\n' + ', '.join(affected) + '\nContinue?',
+                    'Update from schematic', wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                    self) != wx.YES:
+                return
+            self._netlist_path = None
+            self._apply_netlist(netlist, self._source.label)
+        else:
+            if not self._project_path:
+                wx.MessageBox('Use "Open netlist" first, or launch the plugin from KiCad.',
+                              'Update from schematic', wx.OK | wx.ICON_INFORMATION, self)
+                return
+            net_path = self._export_netlist(silent=False)
+            if net_path is None:
+                return
+            self._load_netlist(str(net_path))
 
         # Remove placements for refs that no longer exist, or whose type changed
         if self.netlist:
@@ -1303,7 +1390,7 @@ class BreadboardWindow(wx.Frame):
                     self.board.remove(ref)
                     removed.append(ref)
                 else:
-                    new_type = guess_type_id(ref, comp.value, comp.symbol, comp.lib, comp.description, comp.pin_count, comp.properties)
+                    new_type = self._component_type(comp)
                     old_type = self.board.get_placement(ref).type_id
                     if new_type != old_type:
                         self.board.remove(ref)
@@ -1313,10 +1400,10 @@ class BreadboardWindow(wx.Frame):
                 msgs.append(f'removed orphaned: {", ".join(removed)}')
             if type_changed:
                 msgs.append(f'type changed — re-place: {", ".join(type_changed)}')
+            self._revalidate_live()
+            self.canvas.Refresh()
             if msgs:
                 self.tray.refresh_placed()
-                self._revalidate_live()
-                self.canvas.Refresh()
                 self.SetStatusText(f'Netlist updated. {"; ".join(msgs).capitalize()}.', 0)
 
     def _on_export(self, _evt) -> None:
@@ -1367,7 +1454,14 @@ class BreadboardWindow(wx.Frame):
             path = dlg.GetPath()
         try:
             ann_json = [self.canvas._ann_to_json(a) for a in self.canvas._annotations]
-            save_session(self.board, self._netlist_path, path, annotations=ann_json)
+            layout = self.canvas.layout
+            save_session(self.board, self._netlist_path, path, annotations=ann_json,
+                         layout_options={
+                             'binding_post_side': layout.binding_post_side,
+                             'num_terminals': layout.num_terminals,
+                             'show_binding_posts': self.canvas.show_binding_posts,
+                             'show_branding': layout.show_branding,
+                         }, voltage_offsets=self.canvas.voltage_offsets)
             self.SetStatusText(f'Session saved to {path}', 0)
         except Exception as exc:
             wx.MessageBox(f'Failed to save session:\n{exc}', 'Save session',
@@ -1415,6 +1509,13 @@ class BreadboardWindow(wx.Frame):
             self.prefs.proto_cols, self.prefs.proto_rows = spec.cols, spec.rows
             self.prefs.strip_dir, self.prefs.strip_segment = spec.strip_dir, spec.segment
             self.prefs.perf_bus_rows = spec.bus_rows
+        for key, value in result['layout_options'].items():
+            setattr(self.prefs, key, value)
+        self.canvas.show_binding_posts = self.prefs.show_binding_posts
+        self.canvas.show_branding = self.prefs.show_branding
+        self._tray_sizer.Show(self._binding_panel, self.prefs.show_binding_posts)
+        self._refresh_terminal_rows(self.prefs.num_terminals)
+        self.canvas.voltage_offsets = result['voltage_offsets']
         self.canvas.layout = self._make_layout()
         self._update_proto_tools()
         self.canvas._populate_module_pins()
@@ -1434,6 +1535,9 @@ class BreadboardWindow(wx.Frame):
         self._refresh_terminal_choices()
         self._refresh_probe_choices()
         self._refresh_probe_buttons()
+        if self._sim_pane:
+            self._sim_pane.refresh_sources(self.board)
+            self._sim_pane.clear_results()
 
         self.canvas.clear_history()
         self.canvas.Refresh()
@@ -1503,6 +1607,7 @@ class BreadboardWindow(wx.Frame):
         if p.show_hotkeys != old.show_hotkeys:
             self._tray_sizer.Show(self._hotkey_line,  p.show_hotkeys)
             self._tray_sizer.Show(self._hotkey_sizer, p.show_hotkeys)
+            self._show_cut_hotkey()
             self._tray_panel.Layout()
             self._tray_panel.FitInside()
 
@@ -1594,10 +1699,10 @@ class BreadboardWindow(wx.Frame):
         self._apply_proto_appearance()
         self.canvas.layout = self._make_layout()
         self.canvas._pan_initialized = False
-        self._update_proto_tools()
         self._tray_sizer.Show(self._binding_panel, p.show_binding_posts)
         self._tray_sizer.Show(self._hotkey_line,   p.show_hotkeys)
         self._tray_sizer.Show(self._hotkey_sizer,  p.show_hotkeys)
+        self._update_proto_tools()
         self._refresh_terminal_rows(p.num_terminals)
         self._tray_panel.Layout()
         self._tray_panel.FitInside()
@@ -1628,8 +1733,11 @@ class BreadboardWindow(wx.Frame):
         except Exception:
             pass
         try:
-            import pcbnew
-            lines.append(f'**KiCad:** {pcbnew.GetMajorMinorVersion()}')
+            if self._source is not None:
+                lines.append(f'**KiCad:** {self._source.version} (IPC)')
+            else:
+                import pcbnew
+                lines.append(f'**KiCad:** {pcbnew.GetMajorMinorVersion()}')
         except Exception:
             lines.append('**KiCad:** standalone / not available')
         # CPU
@@ -1998,16 +2106,12 @@ class BreadboardWindow(wx.Frame):
         """Return any placed-component hole connected to net_name."""
         if not self.board or not self.netlist:
             return None
-        for ref, pc in self.board.components.items():
-            comp = self.netlist.components.get(ref)
-            if not comp:
-                continue
-            for pin in comp.pins:
-                if pin.net != net_name:
-                    continue
-                for pin_num, hole in pc.pin_holes.items():
-                    if str(pin_num) == str(pin.number):
-                        return hole
+        net = self.netlist.net_by_name(net_name)
+        if net:
+            pins = schematic_pin_holes(self.board, self.netlist, self.board.build_connectivity())
+            for pn in net.pins:
+                if (pn.ref, pn.pin) in pins:
+                    return pins[pn.ref, pn.pin]
         return None
 
     def _on_volt_labels_toggle(self, show: bool) -> None:
@@ -2016,10 +2120,15 @@ class BreadboardWindow(wx.Frame):
 
     def _on_clear(self, _evt) -> None:
         if wx.MessageBox(
-            'Clear all placed components and wires?', 'Confirm',
+            'Clear all components, wires, cuts, annotations and probes?', 'Confirm',
             wx.YES_NO | wx.ICON_QUESTION, self
         ) == wx.YES:
             self.canvas.push_undo()
+            # KiScope draws its own channel markers in addition to board probes.
+            if self._waveform_frame:
+                self._waveform_frame.clear_probes()
+            self._set_mode(MODE_SELECT)
+            self.canvas._annotations.clear()
             self.board = self._new_board()
             self._auto_assign_gnd()
             self.canvas.reload_board(self.board)
@@ -2138,10 +2247,10 @@ class BreadboardWindow(wx.Frame):
             return None
         uf = self.board.build_connectivity()
         target = uf.find(hole)
-        for ref, placed in self.board.placements.items():
-            nets_dict = self.netlist.nets_for_ref(ref)
-            for pin_num, net in nets_dict.items():
-                pin_hole = placed.pin_holes.get(pin_num)
+        pins = schematic_pin_holes(self.board, self.netlist, uf)
+        for net in self.netlist.nets:
+            for pn in net.pins:
+                pin_hole = pins.get((pn.ref, pn.pin))
                 if pin_hole is not None and uf.find(pin_hole) == target:
                     return net.name
         return None
@@ -2267,12 +2376,23 @@ class BreadboardWindow(wx.Frame):
                 return
             path = str(net_path)
         try:
-            self.netlist = parse_netlist(path)
+            netlist = parse_netlist(path)
         except Exception as exc:
             wx.MessageBox(f'Failed to load netlist:\n{exc}',
                           'Error', wx.OK | wx.ICON_ERROR, self)
             return
+        self._source = None
+        self.SetTitle(APP_TITLE)
         self._netlist_path = path
+        self._apply_netlist(netlist, Path(path).name)
+
+    @staticmethod
+    def _component_type(comp):
+        return guess_type_id(comp.ref, comp.value, comp.symbol, comp.lib, comp.description,
+                             comp.pin_count, comp.properties)
+
+    def _apply_netlist(self, netlist: Netlist, label: str) -> None:
+        self.netlist = netlist
 
         self.canvas.netlist = self.netlist
         self.tray.load_netlist(self.netlist)
@@ -2287,21 +2407,19 @@ class BreadboardWindow(wx.Frame):
 
         n_total = len(self.netlist.components)
         n_shown = sum(
-            1 for ref, comp in self.netlist.components.items()
-            if guess_type_id(ref, comp.value, comp.symbol, comp.lib, comp.description, comp.pin_count, comp.properties) is not None
+            1 for comp in self.netlist.components.values() if self._component_type(comp) is not None
         )
         if n_total == 0:
             self.SetStatusText(
-                f'No components found in {Path(path).name} — '
+                f'No components found in {label} — '
                 'save your schematic in Eeschema first, then use "Update from schematic".', 0
             )
         else:
             note = ''
             if n_total > n_shown:
-                note = (f'  ({n_total - n_shown} power/virtual component(s) '
-                        'not shown — assign via binding posts.)')
+                note = f'  ({n_total - n_shown} unsupported or virtual components hidden.)'
             self.SetStatusText(
-                f'Loaded {n_shown} component(s) from {Path(path).name}.{note}  '
+                f'Loaded {n_shown} component(s) from {label}.{note}  '
                 'Click a component in the tray to place it.', 0
             )
 
@@ -2427,6 +2545,7 @@ class SimPane(wx.Panel):
 
         # Voltage labels toggle
         self._volt_labels_cb = wx.CheckBox(self, label='Show voltage labels on board')
+        self._volt_labels_cb.SetToolTip('Drag voltage labels in Select / Move mode.')
         self._volt_labels_cb.SetValue(True)
         self._volt_labels_cb.SetFont(wx.Font(8, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL,
                                              wx.FONTWEIGHT_NORMAL))
@@ -2771,8 +2890,8 @@ class PreferencesDialog(wx.Dialog):
             'Double (2× full, stacked)', 'Triple (3× full + vertical rails)',
             'Double + side rails (2× full, left & right rails)',
             'Sunny-11 (dual-rail portrait style)',
-            'Perfboard (isolated pads — see Prototype board)',
-            'Stripboard / Veroboard (copper strips — see Prototype board)',
+            'Perfboard (isolated pads)',
+            'Stripboard / Veroboard (copper strips)',
         ])
         self._ch_layout.SetSelection(
             _layout_map.index(prefs.board_layout) if prefs.board_layout in _layout_map else 2)
@@ -2839,7 +2958,6 @@ class PreferencesDialog(wx.Dialog):
             else:
                 btn4.Enable(True)
 
-        self._ch_layout.Bind(wx.EVT_CHOICE, _update_terminal_choices)
         self._ch_post_side.Bind(wx.EVT_CHOICE, _update_terminal_choices)
         _update_terminal_choices()
 
@@ -2882,9 +3000,9 @@ class PreferencesDialog(wx.Dialog):
 
         # ---- Prototype board (second column) ----
         ps = wx.BoxSizer(wx.VERTICAL)
-        ps.Add(section('Prototype board (perfboard / stripboard)'), 0, wx.LEFT | wx.TOP | wx.RIGHT, 10)
-        hint = wx.StaticText(self, label='Used when Layout is Perfboard or Stripboard.\n'
-                                          'Resizing keeps components that still fit.')
+        heading = section('Prototype board')
+        ps.Add(heading, 0, wx.LEFT | wx.TOP | wx.RIGHT, 10)
+        hint = wx.StaticText(self, label='Resizing keeps components that still fit.')
         hint.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_GRAYTEXT))
         ps.Add(hint, 0, wx.LEFT | wx.TOP | wx.RIGHT, 10)
 
@@ -2892,7 +3010,9 @@ class PreferencesDialog(wx.Dialog):
         grid.AddGrowableCol(1)
 
         def glabel(text):
-            grid.Add(wx.StaticText(self, label=text), 0, wx.ALIGN_CENTRE_VERTICAL)
+            label = wx.StaticText(self, label=text)
+            grid.Add(label, 0, wx.ALIGN_CENTRE_VERTICAL)
+            return label
 
         size_row = wx.BoxSizer(wx.HORIZONTAL)
         self._sp_cols = wx.SpinCtrl(self, min=PROTO_MIN_SIZE, max=PROTO_MAX_SIZE,
@@ -2934,7 +3054,7 @@ class PreferencesDialog(wx.Dialog):
         self._ch_strip_dir = wx.Choice(self, choices=['Horizontal (one strip per row)',
                                                       'Vertical (one strip per column)'])
         self._ch_strip_dir.SetSelection(1 if prefs.strip_dir == 'v' else 0)
-        glabel('Stripboard strips:')
+        strip_dir_label = glabel('Stripboard strips:')
         grid.Add(self._ch_strip_dir, 0, wx.EXPAND)
 
         self._segment_map = [0, 2, 3, 4, 5]
@@ -2943,18 +3063,18 @@ class PreferencesDialog(wx.Dialog):
             '4-hole pieces', '5-hole pieces'])
         self._ch_segment.SetSelection(self._segment_map.index(prefs.strip_segment)
                                       if prefs.strip_segment in self._segment_map else 0)
-        glabel('Strip pattern:')
+        segment_label = glabel('Strip pattern:')
         grid.Add(self._ch_segment, 0, wx.EXPAND)
 
         self._ch_bus = wx.Choice(self, choices=['None', '1 strip per edge (+)',
                                                 '2 strips per edge (+ / −)'])
         self._ch_bus.SetSelection(max(0, min(2, prefs.perf_bus_rows)))
-        glabel('Perfboard bus strips:')
+        bus_label = glabel('Perfboard bus strips:')
         grid.Add(self._ch_bus, 0, wx.EXPAND)
 
         self._ch_pad = wx.Choice(self, choices=['Round', 'Square'])
         self._ch_pad.SetSelection(1 if prefs.proto_pad_shape == 'square' else 0)
-        glabel('Perfboard pad shape:')
+        pad_label = glabel('Perfboard pad shape:')
         grid.Add(self._ch_pad, 0, wx.EXPAND)
 
         self._finish_map = ['', 'tin', 'copper', 'gold']
@@ -2987,29 +3107,26 @@ class PreferencesDialog(wx.Dialog):
         self._cb_mount.SetValue(prefs.proto_mount_holes)
         ps.Add(self._cb_mount, 0, wx.LEFT | wx.TOP | wx.RIGHT, 10)
 
-        def _update_proto_controls(_evt=None):
+        def _on_layout_choice(_evt=None):
+            _update_terminal_choices()
             layout = _layout_map[self._ch_layout.GetSelection()]
-            is_perf, is_strip = layout == 'perfboard', layout == 'stripboard'
-            for w in (self._sp_cols, self._sp_rows, self._ch_size_preset, self._ch_finish,
-                      self._cb_board_default, self._cb_proto_labels, self._cb_mount):
-                w.Enable(is_perf or is_strip)
-            self._cp_board.Enable((is_perf or is_strip) and not self._cb_board_default.GetValue())
-            self._ch_strip_dir.Enable(is_strip)
-            self._ch_segment.Enable(is_strip)
-            self._ch_bus.Enable(is_perf)
-            self._ch_pad.Enable(is_perf)
-            self._cb_rail_split.Enable(not (is_perf or is_strip))
+            is_proto = layout in PROTO_LAYOUTS
+            columns.Show(divider, is_proto)
+            columns.Show(ps, is_proto)
+            if is_proto:
+                is_strip = layout == 'stripboard'
+                heading.SetLabel('Stripboard (Veroboard)' if is_strip else 'Perfboard')
+                for widget in (strip_dir_label, self._ch_strip_dir, segment_label, self._ch_segment):
+                    widget.Show(is_strip)
+                for widget in (bus_label, self._ch_bus, pad_label, self._ch_pad):
+                    widget.Show(not is_strip)
+                if self._cb_board_default.GetValue():
+                    self._cp_board.SetColour(wx.Colour(PROTO_BOARD_COLORS[layout]))
+            self._cb_rail_split.Enable(not is_proto)
             for rb in self._rb_rail_style:
-                rb.Enable(not (is_perf or is_strip))
-            if (is_perf or is_strip) and self._cb_board_default.GetValue():
-                self._cp_board.SetColour(wx.Colour(PROTO_BOARD_COLORS[layout]))
-
-        def _on_layout_choice(evt):
-            _update_terminal_choices(evt)
-            _update_proto_controls(evt)
-        self._ch_layout.Bind(wx.EVT_CHOICE, _on_layout_choice)
-        _update_proto_controls()
-        _update_terminal_choices()
+                rb.Enable(not is_proto)
+            outer.Fit(self)
+            self.Layout()
 
         # ---- Buttons ----
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -3022,7 +3139,8 @@ class PreferencesDialog(wx.Dialog):
         btn_sizer.Add(ok_btn, 0)
         columns = wx.BoxSizer(wx.HORIZONTAL)
         columns.Add(sizer, 1, wx.EXPAND)
-        columns.Add(wx.StaticLine(self, style=wx.LI_VERTICAL), 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 10)
+        divider = wx.StaticLine(self, style=wx.LI_VERTICAL)
+        columns.Add(divider, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 10)
         columns.Add(ps, 0, wx.EXPAND)
         outer = wx.BoxSizer(wx.VERTICAL)
         outer.Add(columns, 1, wx.EXPAND)
@@ -3031,7 +3149,8 @@ class PreferencesDialog(wx.Dialog):
         save_btn.Bind(wx.EVT_BUTTON, lambda evt: self.EndModal(wx.ID_SAVE))
 
         self.SetSizer(outer)
-        outer.Fit(self)
+        self._ch_layout.Bind(wx.EVT_CHOICE, _on_layout_choice)
+        _on_layout_choice()
         self.CentreOnParent()
 
     def get_prefs(self) -> Preferences:
